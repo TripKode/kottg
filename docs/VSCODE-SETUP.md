@@ -280,7 +280,7 @@ La extensión funciona con cualquier tema de VSCode. Recomendados:
 1. Verifica que `kottg.exe` existe en la raíz del proyecto
 2. Compila el compilador:
    ```bash
-   go build -o kottg.exe main.go
+   go build -o kottg.exe .
    ```
 
 ### Snippets no se expanden

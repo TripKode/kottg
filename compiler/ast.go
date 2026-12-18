@@ -18,6 +18,16 @@ type Node interface {
 type Program struct {
 	Contracts []*ContractDecl
 	Structs   []*StructDecl // Top-level structs
+	Spans     map[Node]SourceSpan
+}
+
+// SpanOf returns the recorded source range for a parsed node.
+func (p *Program) SpanOf(node Node) (SourceSpan, bool) {
+	if p == nil || node == nil {
+		return SourceSpan{}, false
+	}
+	span, ok := p.Spans[node]
+	return span, ok
 }
 
 func (p *Program) String() string {
@@ -35,13 +45,13 @@ func (p *Program) String() string {
 
 // ContractDecl represents a contract declaration
 type ContractDecl struct {
-	Name       string
-	State      *StateBlock
-	Init       *InitFunction
-	Functions  []*Function
-	Modifiers  []*ModifierDecl
-	Events     []*EventDecl
-	Structs    []*StructDecl
+	Name      string
+	State     *StateBlock
+	Init      *InitFunction
+	Functions []*Function
+	Modifiers []*ModifierDecl
+	Events    []*EventDecl
+	Structs   []*StructDecl
 }
 
 func (c *ContractDecl) String() string {
@@ -136,13 +146,13 @@ func (s *StructType) TypeName() string {
 
 // Function represents a function declaration
 type Function struct {
-	Visibility   string         // "pub", "priv", "" (default priv)
-	IsView       bool           // true for view functions
-	Name         string
-	Parameters   []*Parameter
-	ReturnType   TypeNode       // nil if void
-	Modifiers    []string       // modifier names
-	Body         *BlockStmt
+	Visibility string // "pub", "priv", "" (default priv)
+	IsView     bool   // true for view functions
+	Name       string
+	Parameters []*Parameter
+	ReturnType TypeNode // nil if void
+	Modifiers  []string // modifier names
+	Body       *BlockStmt
 }
 
 func (f *Function) String() string {
@@ -223,9 +233,9 @@ func (e *EventDecl) String() string {
 
 // EventField represents a field in an event
 type EventField struct {
-	Name     string
-	Type     TypeNode
-	Indexed  bool
+	Name    string
+	Type    TypeNode
+	Indexed bool
 }
 
 func (e *EventField) String() string {
@@ -259,10 +269,10 @@ func (b *BlockStmt) statementNode() {}
 
 // LetStmt represents variable declaration: let x: u256 = expr
 type LetStmt struct {
-	Name     string
-	Type     TypeNode // can be nil for type inference
-	Value    Expression
-	IsMut    bool
+	Name  string
+	Type  TypeNode // can be nil for type inference
+	Value Expression
+	IsMut bool
 }
 
 func (l *LetStmt) String() string {

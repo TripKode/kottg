@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "functions": {
+    "SimpleStorage.decrement": ["context.read", "state.read", "state.write"],
+    "SimpleStorage.get": ["state.read"],
+    "SimpleStorage.getOwner": ["state.read"],
+    "SimpleStorage.increment": ["context.read", "state.read", "state.write"],
+    "SimpleStorage.init": ["context.read", "state.write"],
+    "SimpleStorage.modifier:onlyOwner": ["context.read", "state.read"],
+    "SimpleStorage.set": ["context.read", "event.emit", "state.read", "state.write"]
+  }
+}

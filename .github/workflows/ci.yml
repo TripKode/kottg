@@ -1,0 +1,33 @@
+name: Kottg compiler gates
+
+on:
+  pull_request:
+    paths:
+      - '**'
+      - '.github/workflows/ci.yml'
+  push:
+    paths:
+      - '**'
+      - '.github/workflows/ci.yml'
+
+jobs:
+  compiler-gates:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: TripKode/kodechain
+          ref: e2667e57f952050f937eeef03aa57c95ad25b010
+          path: kodechain-engine
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Use checked out KodeChain module
+        run: go mod edit -replace=tc_node_validator_v2=./kodechain-engine
+      - name: Run tests, vet and contract compiler gates
+        run: make ci

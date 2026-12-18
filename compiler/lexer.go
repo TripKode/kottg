@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"fmt"
+	"strings"
 )
 
 // TokenType represents the type of token
@@ -191,6 +192,7 @@ var keywords = map[string]TokenType{
 
 // NewLexer creates a new Lexer
 func NewLexer(input string) *Lexer {
+	input = strings.TrimPrefix(input, "\uFEFF")
 	l := &Lexer{
 		input:  input,
 		line:   1,

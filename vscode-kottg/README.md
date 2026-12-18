@@ -159,7 +159,7 @@ The extension works with the workspace settings in `.vscode/settings.json`:
 
 ### Compilation errors
 
-1. Ensure `kottg.exe` is built (`go build main.go`)
+1. Ensure `kottg.exe` is built (`go build .`)
 2. Check that the compiler is in the workspace root
 3. Verify the contract syntax is correct
 

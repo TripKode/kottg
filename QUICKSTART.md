@@ -8,10 +8,10 @@ git clone https://github.com/kodechain/kottg.git
 cd kottg
 
 # 2. Compilar el compilador
-go build -o kottg main.go
+go build -o kottg .
 
 # En Windows
-go build -o kottg.exe main.go
+go build -o kottg.exe .
 
 # 3. Verificar instalación
 ./kottg -version

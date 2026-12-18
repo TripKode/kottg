@@ -2,16 +2,22 @@ package compiler
 
 import (
 	"fmt"
+	"math/big"
+	"strconv"
 	"strings"
 )
 
 // SemanticAnalyzer performs semantic analysis on the AST
 type SemanticAnalyzer struct {
-	errors  []string
-	scopes  *ScopeStack
-	contract *ContractDecl
+	errors          []string
+	diagnostics     []Diagnostic
+	scopes          *ScopeStack
+	contract        *ContractDecl
 	currentFunction *Function
-	inLoop  bool
+	inLoop          bool
+	effects         []EffectReport
+	spans           map[Node]SourceSpan
+	currentNode     Node
 }
 
 // NewSemanticAnalyzer creates a new semantic analyzer
@@ -27,9 +33,80 @@ func (sa *SemanticAnalyzer) Errors() []string {
 	return sa.errors
 }
 
+// Effects returns the inferred effects from the most recent Analyze call.
+func (sa *SemanticAnalyzer) Effects() []EffectReport {
+	result := make([]EffectReport, len(sa.effects))
+	for i, report := range sa.effects {
+		result[i] = EffectReport{Contract: report.Contract, Function: report.Function, Effects: append([]Effect(nil), report.Effects...)}
+		if report.Span != nil {
+			spanCopy := *report.Span
+			result[i].Span = &spanCopy
+		}
+		if report.BytecodeSize != nil {
+			sizeCopy := *report.BytecodeSize
+			result[i].BytecodeSize = &sizeCopy
+		}
+		if report.GasEstimate != nil {
+			gasCopy := *report.GasEstimate
+			result[i].GasEstimate = &gasCopy
+		}
+		if report.Delta != nil {
+			deltaCopy := *report.Delta
+			deltaCopy.EffectsAdded = append([]Effect(nil), report.Delta.EffectsAdded...)
+			deltaCopy.EffectsRemoved = append([]Effect(nil), report.Delta.EffectsRemoved...)
+			if report.Delta.PreviousBytecodeSize != nil {
+				value := *report.Delta.PreviousBytecodeSize
+				deltaCopy.PreviousBytecodeSize = &value
+			}
+			if report.Delta.BytecodeSizeChange != nil {
+				value := *report.Delta.BytecodeSizeChange
+				deltaCopy.BytecodeSizeChange = &value
+			}
+			result[i].Delta = &deltaCopy
+		}
+	}
+	return result
+}
+
+// Diagnostics returns semantic errors with stable codes and source locations.
+func (sa *SemanticAnalyzer) Diagnostics() []Diagnostic {
+	return cloneDiagnostics(sa.diagnostics)
+}
+
 // addError adds a semantic error
 func (sa *SemanticAnalyzer) addError(msg string) {
 	sa.errors = append(sa.errors, msg)
+	code := "semantic.error"
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(lower, "forbidden effects"):
+		code = "semantic.effect"
+	case strings.Contains(lower, "type mismatch"), strings.Contains(lower, "cannot assign"),
+		strings.Contains(lower, "cannot compare"), strings.Contains(lower, "invalid explicit cast"),
+		strings.Contains(lower, "requires numeric"), strings.Contains(lower, "must be numeric"),
+		strings.Contains(lower, "unsupported or invalid"), strings.Contains(lower, "invalid type"):
+		code = "semantic.type"
+	case strings.Contains(lower, "undefined"), strings.Contains(lower, "unknown"):
+		code = "semantic.name"
+	case strings.Contains(lower, "outside of loop"), strings.Contains(lower, "expects return"),
+		strings.Contains(lower, "does not have a return"):
+		code = "semantic.control"
+	}
+	diagnostic := Diagnostic{Code: code, Severity: "error", Message: msg}
+	if span, ok := sa.spans[sa.currentNode]; ok {
+		spanCopy := span
+		diagnostic.Span = &spanCopy
+	}
+	sa.diagnostics = append(sa.diagnostics, diagnostic)
+}
+
+func (sa *SemanticAnalyzer) withNode(node Node, visit func()) {
+	previous := sa.currentNode
+	if node != nil {
+		sa.currentNode = node
+	}
+	defer func() { sa.currentNode = previous }()
+	visit()
 }
 
 // ===========================
@@ -121,7 +198,6 @@ func (ss *ScopeStack) Lookup(name string) *Symbol {
 func isPrimitiveType(typeName string) bool {
 	primitives := []string{
 		"bool", "u8", "u16", "u32", "u64", "u128", "u256",
-		"i8", "i16", "i32", "i64", "i128", "i256",
 		"address", "hash", "bytes", "string",
 	}
 	for _, p := range primitives {
@@ -153,28 +229,119 @@ func isIntegerType(typeName string) bool {
 
 // typesMatch checks if two types are compatible
 func (sa *SemanticAnalyzer) typesMatch(t1, t2 TypeNode) bool {
-	if t1 == nil || t2 == nil {
-		return false
-	}
-	n1, n2 := t1.TypeName(), t2.TypeName()
-	if n1 == n2 {
+	return t1 != nil && t2 != nil && t1.TypeName() == t2.TypeName()
+}
+
+// expressionsMatch lets an integer literal adopt the other expression's
+// numeric type when the literal fits. Named numeric values stay invariant.
+func (sa *SemanticAnalyzer) expressionsMatch(t1 TypeNode, e1 Expression, t2 TypeNode, e2 Expression) bool {
+	if sa.typesMatch(t1, t2) {
 		return true
 	}
-	// KSP-F2: familia numérica compatible — la seguridad la garantiza el
-	// RANGE-CHECK en runtime (emitRangeCheck), no el checker estático.
-	if isNumericType(n1) && isNumericType(n2) {
+	// Literal zero is the null identity value; allowing it keeps zero-address
+	// checks concise without permitting arbitrary address/number conversions.
+	if (typeNameOf(t1) == "address" && isZeroInteger(e2)) ||
+		(typeNameOf(t2) == "address" && isZeroInteger(e1)) {
 		return true
 	}
-	// KSP-1: identidad address = u256 en runtime (hash QSH completo), por lo
-	// que address ↔ numérico es comparable/asignable estáticamente.
-	if (n1 == "address" && isNumericType(n2)) || (n2 == "address" && isNumericType(n1)) {
-		return true
+	if isNumericType(typeNameOf(t1)) {
+		if value, ok := integerConstant(e2); ok && integerFitsType(value, typeNameOf(t1)) {
+			return true
+		}
+	}
+	if isNumericType(typeNameOf(t2)) {
+		if value, ok := integerConstant(e1); ok && integerFitsType(value, typeNameOf(t2)) {
+			return true
+		}
 	}
 	return false
 }
 
+func (sa *SemanticAnalyzer) expressionAssignable(target TypeNode, valueType TypeNode, value Expression) bool {
+	if sa.typesMatch(target, valueType) {
+		return true
+	}
+	if typeNameOf(target) == "address" && isZeroInteger(value) {
+		return true
+	}
+	if isNumericType(typeNameOf(target)) {
+		if literal, ok := integerConstant(value); ok && integerFitsType(literal, typeNameOf(target)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isZeroInteger(expr Expression) bool {
+	value, ok := integerConstant(expr)
+	return ok && value.Sign() == 0
+}
+
+func integerConstant(expr Expression) (*big.Int, bool) {
+	switch e := expr.(type) {
+	case *IntegerLiteral:
+		return new(big.Int).SetString(e.Value, 0)
+	case *UnaryExpr:
+		if e.Operator == "-" {
+			if literal, ok := e.Operand.(*IntegerLiteral); ok {
+				if value, valid := new(big.Int).SetString(literal.Value, 0); valid {
+					return value.Neg(value), true
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
+func integerFitsType(value *big.Int, typeName string) bool {
+	if value == nil {
+		return false
+	}
+	signed := strings.HasPrefix(typeName, "i")
+	prefix := "u"
+	if signed {
+		prefix = "i"
+	}
+	if !strings.HasPrefix(typeName, prefix) {
+		return false
+	}
+	parsed, err := strconv.ParseUint(strings.TrimPrefix(typeName, prefix), 10, 32)
+	if err != nil || parsed == 0 {
+		return false
+	}
+	limit := new(big.Int).Lsh(big.NewInt(1), uint(parsed))
+	if signed {
+		limit.Rsh(limit, 1)
+		min := new(big.Int).Neg(new(big.Int).Set(limit))
+		max := new(big.Int).Sub(limit, big.NewInt(1))
+		return value.Cmp(min) >= 0 && value.Cmp(max) <= 0
+	}
+	return value.Sign() >= 0 && value.Cmp(limit) < 0
+}
+
+func explicitCastAllowed(source, target TypeNode) bool {
+	if source == nil || target == nil {
+		return false
+	}
+	src, dst := source.TypeName(), target.TypeName()
+	if src == dst {
+		return true
+	}
+	return (isNumericType(src) || src == "address" || src == "hash") &&
+		(isNumericType(dst) || dst == "address" || dst == "hash")
+}
+
 // getExpressionType returns the type of an expression
 func (sa *SemanticAnalyzer) getExpressionType(expr Expression) TypeNode {
+	previous := sa.currentNode
+	if expr != nil {
+		sa.currentNode = expr
+	}
+	defer func() { sa.currentNode = previous }()
+	return sa.inferExpressionType(expr)
+}
+
+func (sa *SemanticAnalyzer) inferExpressionType(expr Expression) TypeNode {
 	switch e := expr.(type) {
 	case *Identifier:
 		return sa.getIdentifierType(e)
@@ -197,6 +364,26 @@ func (sa *SemanticAnalyzer) getExpressionType(expr Expression) TypeNode {
 	case *IndexExpr:
 		return sa.getIndexExprType(e)
 	case *CastExpr:
+		sourceType := sa.getExpressionType(e.Value)
+		if !sa.isValidType(e.TargetType) {
+			if e.TargetType != nil {
+				sa.addError(fmt.Sprintf("unsupported or invalid cast target type: %s", e.TargetType.TypeName()))
+			} else {
+				sa.addError("unsupported or invalid cast target type")
+			}
+			return nil
+		}
+		if !explicitCastAllowed(sourceType, e.TargetType) {
+			sourceName, targetName := "<unknown>", "<unknown>"
+			if sourceType != nil {
+				sourceName = sourceType.TypeName()
+			}
+			if e.TargetType != nil {
+				targetName = e.TargetType.TypeName()
+			}
+			sa.addError(fmt.Sprintf("invalid explicit cast from %s to %s", sourceName, targetName))
+			return nil
+		}
 		return e.TargetType
 	case *VecLiteral:
 		if len(e.Elements) > 0 {
@@ -259,16 +446,21 @@ func (sa *SemanticAnalyzer) getBinaryExprType(expr *BinaryExpr) TypeNode {
 				expr.Operator, leftType.TypeName(), rightType.TypeName()))
 			return nil
 		}
-		if !sa.typesMatch(leftType, rightType) {
+		if !sa.expressionsMatch(leftType, expr.Left, rightType, expr.Right) {
 			sa.addError(fmt.Sprintf("type mismatch: %s %s %s",
 				leftType.TypeName(), expr.Operator, rightType.TypeName()))
 			return nil
+		}
+		if _, leftLiteral := integerConstant(expr.Left); leftLiteral {
+			if _, rightLiteral := integerConstant(expr.Right); !rightLiteral {
+				return rightType
+			}
 		}
 		return leftType
 
 	case "==", "!=":
 		// Equality operators require matching types
-		if !sa.typesMatch(leftType, rightType) {
+		if !sa.expressionsMatch(leftType, expr.Left, rightType, expr.Right) {
 			sa.addError(fmt.Sprintf("cannot compare %s with %s",
 				leftType.TypeName(), rightType.TypeName()))
 			return nil
@@ -277,7 +469,8 @@ func (sa *SemanticAnalyzer) getBinaryExprType(expr *BinaryExpr) TypeNode {
 
 	case "<", ">", "<=", ">=":
 		// Comparison operators require numeric types
-		if !isNumericType(leftType.TypeName()) || !isNumericType(rightType.TypeName()) {
+		if !isNumericType(leftType.TypeName()) || !isNumericType(rightType.TypeName()) ||
+			!sa.expressionsMatch(leftType, expr.Left, rightType, expr.Right) {
 			sa.addError(fmt.Sprintf("operator %s requires numeric operands",
 				expr.Operator))
 			return nil
@@ -482,10 +675,10 @@ func (sa *SemanticAnalyzer) getPrecompiledCallType(method string, args []Express
 // getMsgMemberType returns the type of a msg context member
 func (sa *SemanticAnalyzer) getMsgMemberType(member string) TypeNode {
 	msgMembers := map[string]string{
-		"sender":  "address",
-		"value":   "u256",
-		"data":    "bytes",
-		"gas":     "u64",
+		"sender": "address",
+		"value":  "u256",
+		"data":   "bytes",
+		"gas":    "u64",
 	}
 	if typeName, ok := msgMembers[member]; ok {
 		return &PrimitiveType{Name: typeName}
@@ -590,7 +783,7 @@ func (sa *SemanticAnalyzer) getIndexExprType(expr *IndexExpr) TypeNode {
 	if mapType, ok := objectType.(*MapType); ok {
 		// Check index type matches key type
 		indexType := sa.getExpressionType(expr.Index)
-		if indexType != nil && !sa.typesMatch(indexType, mapType.KeyType) {
+		if indexType != nil && !sa.expressionsMatch(indexType, expr.Index, mapType.KeyType, expr.Index) {
 			sa.addError(fmt.Sprintf("map key type mismatch: expected %s, got %s",
 				mapType.KeyType.TypeName(), indexType.TypeName()))
 		}
@@ -607,6 +800,19 @@ func (sa *SemanticAnalyzer) getIndexExprType(expr *IndexExpr) TypeNode {
 
 // Analyze performs semantic analysis on the program
 func (sa *SemanticAnalyzer) Analyze(program *Program) bool {
+	sa.errors = nil
+	sa.diagnostics = nil
+	sa.effects = nil
+	sa.scopes = NewScopeStack()
+	sa.spans = nil
+	sa.currentNode = nil
+	if program != nil {
+		sa.spans = program.Spans
+	}
+	if program == nil {
+		sa.addError("program is nil")
+		return false
+	}
 	// Analyze top-level structs
 	for _, structDecl := range program.Structs {
 		sa.analyzeStructDecl(structDecl, true)
@@ -617,11 +823,42 @@ func (sa *SemanticAnalyzer) Analyze(program *Program) bool {
 		sa.analyzeContract(contract)
 	}
 
+	sa.effects = InferEffects(program)
+	for _, contract := range program.Contracts {
+		for _, fn := range contract.Functions {
+			if !fn.IsView {
+				continue
+			}
+			for _, report := range sa.effects {
+				if report.Contract != contract.Name || report.Function != fn.Name {
+					continue
+				}
+				var forbidden []string
+				for _, effect := range report.Effects {
+					switch effect {
+					case EffectStateRead, EffectContextRead, EffectStakingRead:
+					default:
+						forbidden = append(forbidden, string(effect))
+					}
+				}
+				if len(forbidden) > 0 {
+					sa.withNode(fn, func() {
+						sa.addError(fmt.Sprintf("view function %s has forbidden effects: %s", fn.Name, strings.Join(forbidden, ", ")))
+					})
+				}
+				break
+			}
+		}
+	}
+
 	return len(sa.errors) == 0
 }
 
 // analyzeStructDecl analyzes a struct declaration
 func (sa *SemanticAnalyzer) analyzeStructDecl(structDecl *StructDecl, isTopLevel bool) {
+	previousNode := sa.currentNode
+	sa.currentNode = structDecl
+	defer func() { sa.currentNode = previousNode }()
 	// Register struct in scope
 	sa.scopes.Define(structDecl.Name, &Symbol{
 		Name: structDecl.Name,
@@ -642,7 +879,7 @@ func (sa *SemanticAnalyzer) analyzeStructDecl(structDecl *StructDecl, isTopLevel
 func (sa *SemanticAnalyzer) isValidType(typeNode TypeNode) bool {
 	switch t := typeNode.(type) {
 	case *PrimitiveType:
-		return isPrimitiveType(t.Name) || sa.scopes.Lookup(t.Name) != nil
+		return isPrimitiveType(t.Name) || (!isNumericType(t.Name) && sa.scopes.Lookup(t.Name) != nil)
 	case *VecType:
 		return sa.isValidType(t.ElementType)
 	case *MapType:
@@ -656,6 +893,9 @@ func (sa *SemanticAnalyzer) isValidType(typeNode TypeNode) bool {
 
 // analyzeContract analyzes a contract
 func (sa *SemanticAnalyzer) analyzeContract(contract *ContractDecl) {
+	previousNode := sa.currentNode
+	sa.currentNode = contract
+	defer func() { sa.currentNode = previousNode }()
 	sa.contract = contract
 
 	// Create contract scope
@@ -670,25 +910,34 @@ func (sa *SemanticAnalyzer) analyzeContract(contract *ContractDecl) {
 	// Register state variables
 	if contract.State != nil {
 		for _, stateVar := range contract.State.Variables {
-			if !sa.scopes.Define(stateVar.Name, &Symbol{
-				Name:      stateVar.Name,
-				Type:      stateVar.Type,
-				Kind:      SymbolStateVar,
-				IsMutable: true, // state variables are always mutable
-			}) {
-				sa.addError(fmt.Sprintf("duplicate state variable: %s", stateVar.Name))
-			}
+			sa.withNode(stateVar, func() {
+				if !sa.scopes.Define(stateVar.Name, &Symbol{
+					Name:      stateVar.Name,
+					Type:      stateVar.Type,
+					Kind:      SymbolStateVar,
+					IsMutable: true, // state variables are always mutable
+				}) {
+					sa.addError(fmt.Sprintf("duplicate state variable: %s", stateVar.Name))
+				}
 
-			// Check type validity
-			if !sa.isValidType(stateVar.Type) {
-				sa.addError(fmt.Sprintf("invalid type for state variable %s: %s",
-					stateVar.Name, stateVar.Type.TypeName()))
-			}
+				// Check type validity
+				if !sa.isValidType(stateVar.Type) {
+					sa.addError(fmt.Sprintf("invalid type for state variable %s: %s",
+						stateVar.Name, stateVar.Type.TypeName()))
+				}
+			})
 		}
 	}
 
 	// Register events
 	for _, event := range contract.Events {
+		for _, field := range event.Fields {
+			sa.withNode(field, func() {
+				if !sa.isValidType(field.Type) {
+					sa.addError(fmt.Sprintf("event %s: invalid field type %s", event.Name, field.Type.TypeName()))
+				}
+			})
+		}
 		sa.scopes.Define(event.Name, &Symbol{
 			Name: event.Name,
 			Type: nil, // events don't have a type
@@ -732,11 +981,19 @@ func (sa *SemanticAnalyzer) analyzeContract(contract *ContractDecl) {
 
 // analyzeInitFunction analyzes the init function
 func (sa *SemanticAnalyzer) analyzeInitFunction(init *InitFunction) {
+	previousNode := sa.currentNode
+	sa.currentNode = init
+	defer func() { sa.currentNode = previousNode }()
 	sa.scopes.PushScope()
 	defer sa.scopes.PopScope()
 
 	// Register parameters
 	for _, param := range init.Parameters {
+		sa.withNode(param, func() {
+			if !sa.isValidType(param.Type) {
+				sa.addError(fmt.Sprintf("unsupported or invalid parameter type for %s: %s", param.Name, param.Type.TypeName()))
+			}
+		})
 		if !sa.scopes.Define(param.Name, &Symbol{
 			Name:      param.Name,
 			Type:      param.Type,
@@ -753,6 +1010,9 @@ func (sa *SemanticAnalyzer) analyzeInitFunction(init *InitFunction) {
 
 // analyzeModifier analyzes a modifier
 func (sa *SemanticAnalyzer) analyzeModifier(modifier *ModifierDecl) {
+	previousNode := sa.currentNode
+	sa.currentNode = modifier
+	defer func() { sa.currentNode = previousNode }()
 	sa.scopes.PushScope()
 	defer sa.scopes.PopScope()
 
@@ -761,6 +1021,9 @@ func (sa *SemanticAnalyzer) analyzeModifier(modifier *ModifierDecl) {
 
 // analyzeFunction analyzes a function
 func (sa *SemanticAnalyzer) analyzeFunction(fn *Function) {
+	previousNode := sa.currentNode
+	sa.currentNode = fn
+	defer func() { sa.currentNode = previousNode }()
 	sa.currentFunction = fn
 	defer func() { sa.currentFunction = nil }()
 
@@ -775,6 +1038,11 @@ func (sa *SemanticAnalyzer) analyzeFunction(fn *Function) {
 
 	// Register parameters
 	for _, param := range fn.Parameters {
+		sa.withNode(param, func() {
+			if !sa.isValidType(param.Type) {
+				sa.addError(fmt.Sprintf("unsupported or invalid parameter type for %s: %s", param.Name, param.Type.TypeName()))
+			}
+		})
 		if !sa.scopes.Define(param.Name, &Symbol{
 			Name:      param.Name,
 			Type:      param.Type,
@@ -797,6 +1065,9 @@ func (sa *SemanticAnalyzer) analyzeFunction(fn *Function) {
 
 	// Check return type
 	if fn.ReturnType != nil {
+		if !sa.isValidType(fn.ReturnType) {
+			sa.addError(fmt.Sprintf("unsupported or invalid return type in function %s: %s", fn.Name, fn.ReturnType.TypeName()))
+		}
 		// TODO: Check that all code paths return a value
 	}
 }
@@ -810,6 +1081,9 @@ func (sa *SemanticAnalyzer) analyzeBlock(block *BlockStmt) {
 
 // analyzeStatement analyzes a statement
 func (sa *SemanticAnalyzer) analyzeStatement(stmt Statement) {
+	previousNode := sa.currentNode
+	sa.currentNode = stmt
+	defer func() { sa.currentNode = previousNode }()
 	switch s := stmt.(type) {
 	case *LetStmt:
 		sa.analyzeLetStmt(s)
@@ -860,7 +1134,10 @@ func (sa *SemanticAnalyzer) analyzeLetStmt(stmt *LetStmt) {
 
 	// If type annotation exists, check compatibility
 	if stmt.Type != nil {
-		if !sa.typesMatch(stmt.Type, valueType) {
+		if !sa.isValidType(stmt.Type) {
+			sa.addError(fmt.Sprintf("unsupported or invalid type for variable %s: %s", stmt.Name, stmt.Type.TypeName()))
+		}
+		if !sa.expressionAssignable(stmt.Type, valueType, stmt.Value) {
 			sa.addError(fmt.Sprintf("type mismatch in variable %s: declared as %s, assigned %s",
 				stmt.Name, stmt.Type.TypeName(), valueType.TypeName()))
 		}
@@ -890,7 +1167,7 @@ func (sa *SemanticAnalyzer) analyzeAssignStmt(stmt *AssignStmt) {
 	}
 
 	// Check type compatibility
-	if !sa.typesMatch(targetType, valueType) {
+	if !sa.expressionAssignable(targetType, valueType, stmt.Value) {
 		sa.addError(fmt.Sprintf("cannot assign %s to %s",
 			valueType.TypeName(), targetType.TypeName()))
 	}
@@ -903,14 +1180,6 @@ func (sa *SemanticAnalyzer) analyzeAssignStmt(stmt *AssignStmt) {
 		}
 	}
 
-	// Check view function constraint
-	if sa.currentFunction != nil && sa.currentFunction.IsView {
-		if memberExpr, ok := stmt.Target.(*MemberExpr); ok {
-			if ident, ok := memberExpr.Object.(*Identifier); ok && ident.Name == "self" {
-				sa.addError("view functions cannot modify state")
-			}
-		}
-	}
 }
 
 // analyzeCompoundAssignStmt analyzes compound assignment
@@ -923,7 +1192,7 @@ func (sa *SemanticAnalyzer) analyzeCompoundAssignStmt(stmt *CompoundAssignStmt) 
 	}
 
 	// Check type compatibility
-	if !sa.typesMatch(targetType, valueType) {
+	if !sa.expressionAssignable(targetType, valueType, stmt.Value) {
 		sa.addError(fmt.Sprintf("type mismatch in compound assignment: %s and %s",
 			targetType.TypeName(), valueType.TypeName()))
 	}
@@ -960,7 +1229,7 @@ func (sa *SemanticAnalyzer) analyzeReturnStmt(stmt *ReturnStmt) {
 		return
 	}
 
-	if !sa.typesMatch(sa.currentFunction.ReturnType, valueType) {
+	if !sa.expressionAssignable(sa.currentFunction.ReturnType, valueType, stmt.Value) {
 		sa.addError(fmt.Sprintf("return type mismatch: expected %s, got %s",
 			sa.currentFunction.ReturnType.TypeName(), valueType.TypeName()))
 	}

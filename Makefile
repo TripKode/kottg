@@ -14,28 +14,28 @@ all: build
 .PHONY: build
 build:
 	@echo "Building kottg compiler..."
-	go build -o $(BINARY_NAME) main.go
+	go build -o $(BINARY_NAME) .
 	@echo "Build complete: $(BINARY_NAME)"
 
 # Build for Windows
 .PHONY: build-windows
 build-windows:
 	@echo "Building for Windows..."
-	GOOS=windows GOARCH=amd64 go build -o $(BINARY_WIN) main.go
+	GOOS=windows GOARCH=amd64 go build -o $(BINARY_WIN) .
 	@echo "Build complete: $(BINARY_WIN)"
 
 # Build for Linux
 .PHONY: build-linux
 build-linux:
 	@echo "Building for Linux..."
-	GOOS=linux GOARCH=amd64 go build -o $(BINARY_UNIX) main.go
+	GOOS=linux GOARCH=amd64 go build -o $(BINARY_UNIX) .
 	@echo "Build complete: $(BINARY_UNIX)"
 
 # Build for macOS
 .PHONY: build-darwin
 build-darwin:
 	@echo "Building for macOS..."
-	GOOS=darwin GOARCH=arm64 go build -o $(BINARY_NAME)_darwin main.go
+	GOOS=darwin GOARCH=arm64 go build -o $(BINARY_NAME)_darwin .
 	@echo "Build complete: $(BINARY_NAME)_darwin"
 
 # Build for all platforms
@@ -55,6 +55,16 @@ install:
 test:
 	@echo "Running tests..."
 	go test ./...
+
+# Required semantic, compiler and contract gates used by CI.
+.PHONY: check-contracts e2e-localnet ci
+check-contracts:
+	go run ./cmd/checkcontracts
+
+e2e-localnet:
+	go run ./cmd/localnet-e2e
+
+ci: test vet check-contracts
 
 # Run tests with coverage
 .PHONY: test-coverage

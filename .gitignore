@@ -66,6 +66,7 @@ out/
 *.cache
 tmp/
 temp/
+/$output
 
 # VSCode extension packaging (if we package the extension)
 vscode-kottg/*.vsix
@@ -88,3 +89,14 @@ crash.log
 coverage.txt
 coverage.html
 *.cover
+*.coverprofile
+
+# Generated test reports and profiling artifacts; keep test sources and fixtures
+# (for example *_test.go and testdata/) under version control.
+/coverage/
+/.coverage/
+test-results/
+test-artifacts/
+*.junit.xml
+*.pprof
+*.trace

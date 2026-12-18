@@ -140,14 +140,14 @@ const (
 
 // Frame / layout de memoria del contrato
 const (
-	frameBase   uint64 = 0x400 // parámetros + locales de la función actual
-	frameLimit  uint64 = 0x800 // límite del área de frame
-	eventBase   uint64 = 0x100 // área de datos de eventos (LOG)
+	frameBase  uint64 = 0x400 // parámetros + locales de la función actual
+	frameLimit uint64 = 0x800 // límite del área de frame
+	eventBase  uint64 = 0x100 // área de datos de eventos (LOG)
 	// KSP-F2: scratch para derivación de claves de mappings (QSH) y sec.qsh.
 	// [0x300..0x340) = pad32(key) ++ pad32(base_id) → QSH → slot
 	// [0x380..0x3a0) = valor a hashear con sec.qsh
-	keyScratch  uint64 = 0x300
-	qshScratch  uint64 = 0x380
+	keyScratch uint64 = 0x300
+	qshScratch uint64 = 0x380
 	// KSP-3: scratch de llamadas externas (ext.call).
 	// [0x200..) = calldata (selector ‖ 28 ceros ‖ args) — ≤ 8 args
 	// [0x080..0x0a0) = primera palabra del returndata del llamado
@@ -156,18 +156,21 @@ const (
 	// KSP-3: zona de bytecode para ext.create (KBs de código — lejos del
 	// frame 0x400..0x800 y de todos los scratches)
 	createCodeScratch uint64 = 0x100000
-	ksmActive          = true // KSM activo por defecto (Fase 1)
+	ksmActive                = true // KSM activo por defecto (Fase 1)
 )
 
-// Máximos por tipo para los range-checks KSM (Fase 2: u64/u128).
+// Máximos por tipo para los range-checks KSM de enteros unsigned estrechos.
 var typeMaxBits = map[string]uint{
+	"u8":   8,
+	"u16":  16,
+	"u32":  32,
 	"u64":  64,
 	"u128": 128,
 }
 
 // pendingJump — backpatching (1.1)
 type pendingJump struct {
-	at    int    // offset del operando del PUSH2 en code
+	at    int // offset del operando del PUSH2 en code
 	label string
 }
 
@@ -184,21 +187,23 @@ type BytecodeGenerator struct {
 	labelCounter int
 	pending      []pendingJump
 
-	stateVarSlots map[string]int   // state var escalar -> storage slot
-	mapBases       map[string]int   // state var map/vec -> base id para derivación
-	stateVarTypes  map[string]string // KSP-F2: state var -> tipo ("u64","u128","u256","address","bool")
+	stateVarSlots map[string]int    // state var escalar -> storage slot
+	mapBases      map[string]int    // state var map/vec -> base id para derivación
+	stateVarTypes map[string]string // KSP-F2: state var -> tipo ("u64","u128","u256","address","bool")
 	varSlots      map[string]uint64 // frame var -> offset de memoria
 	varTypes      map[string]string // KSP-F2: nombre de variable/param -> tipo ("u64","u128","u256","address","bool")
 	frameNext     uint64
 	contract      *ContractDecl
 
-	modifiers   map[string]*ModifierDecl
-	events      map[string]*EventDecl
-	loopStack   []loopCtx
-	trapQueue   []string
-	errors      []string
-	inFunction  bool
-	hasReturn   bool
+	modifiers     map[string]*ModifierDecl
+	events        map[string]*EventDecl
+	loopStack     []loopCtx
+	trapQueue     []string
+	errors        []string
+	inFunction    bool
+	hasReturn     bool
+	functionSizes map[string]int
+	returnType    string
 }
 
 func NewBytecodeGenerator() *BytecodeGenerator {
@@ -209,14 +214,24 @@ func NewBytecodeGenerator() *BytecodeGenerator {
 		mapBases:      make(map[string]int),
 		stateVarTypes: make(map[string]string),
 		varSlots:      make(map[string]uint64),
-		varTypes:       make(map[string]string),
+		varTypes:      make(map[string]string),
 		modifiers:     make(map[string]*ModifierDecl),
 		events:        make(map[string]*EventDecl),
 		errors:        []string{},
+		functionSizes: make(map[string]int),
 	}
 }
 
 func (bg *BytecodeGenerator) Errors() []string { return bg.errors }
+
+// FunctionBytecodeSizes returns emitted byte counts for init and dispatched functions.
+func (bg *BytecodeGenerator) FunctionBytecodeSizes() map[string]int {
+	sizes := make(map[string]int, len(bg.functionSizes))
+	for name, size := range bg.functionSizes {
+		sizes[name] = size
+	}
+	return sizes
+}
 
 func (bg *BytecodeGenerator) addError(msg string) { bg.errors = append(bg.errors, msg) }
 
@@ -338,6 +353,10 @@ func (bg *BytecodeGenerator) Generate(program *Program) ([]byte, error) {
 	if len(program.Contracts) == 0 {
 		return nil, fmt.Errorf("no hay contratos en el programa")
 	}
+	if len(program.Contracts) != 1 {
+		return nil, fmt.Errorf("Generate compiles one contract per bytecode output; got %d contracts", len(program.Contracts))
+	}
+	bg.functionSizes = make(map[string]int)
 	contract := program.Contracts[0]
 	bg.contract = contract
 
@@ -373,14 +392,20 @@ func (bg *BytecodeGenerator) Generate(program *Program) ([]byte, error) {
 	bg.generateDispatcher(contract)
 
 	// 2) Código de init (despachable por su KSEL-8 — params por calldata)
-	bg.generateInitFunction(contract.Init)
+	if contract.Init != nil {
+		start := len(bg.code)
+		bg.generateInitFunction(contract.Init)
+		bg.functionSizes["init"] = len(bg.code) - start
+	}
 
 	// 4) Funciones pub + view (las priv no entran al dispatcher)
 	for _, fn := range contract.Functions {
 		if fn.Visibility != "pub" && !fn.IsView {
 			continue // priv: no generada en Fase 1 (sin llamadas internas)
 		}
+		start := len(bg.code)
 		bg.generateFunction(fn)
+		bg.functionSizes[fn.Name] = len(bg.code) - start
 	}
 	bg.emitPendingTraps()
 
@@ -431,6 +456,7 @@ func (bg *BytecodeGenerator) generateDispatcher(contract *ContractDecl) {
 // generateInitFunction genera init como función despachable.
 func (bg *BytecodeGenerator) generateInitFunction(init *InitFunction) {
 	bg.markLabel("ksm_init_entry")
+	bg.returnType = ""
 	bg.pushFrame()
 	bg.bindParamsToFrame(init.Parameters)
 	bg.generateBlock(init.Body)
@@ -443,6 +469,7 @@ func (bg *BytecodeGenerator) generateInitFunction(init *InitFunction) {
 func (bg *BytecodeGenerator) generateFunction(fn *Function) {
 	fnLabel := fmt.Sprintf("fn_%s", fn.Name)
 	bg.markLabel(fnLabel)
+	bg.returnType = typeNameOf(fn.ReturnType)
 	bg.pushFrame()
 
 	// (1.3) Parámetros: palabras de calldata 1..n → frame de memoria
@@ -538,9 +565,11 @@ func (bg *BytecodeGenerator) generateAssignStmt(stmt *AssignStmt) {
 	case *Identifier:
 		bg.generateExpression(stmt.Value)
 		if slot, ok := bg.varSlots[target.Name]; ok {
+			bg.rangeCheckIfTyped(bg.varTypes[target.Name])
 			bg.emitPushU64(slot)
 			bg.emit(OP_MSTORE)
 		} else if slot, ok := bg.stateVarSlots[target.Name]; ok {
+			bg.rangeCheckIfTyped(bg.stateVarTypes[target.Name])
 			bg.emitPushInt(int64(slot))
 			bg.emit(OP_SSTORE)
 		} else {
@@ -557,7 +586,7 @@ func (bg *BytecodeGenerator) generateAssignStmt(stmt *AssignStmt) {
 				return
 			}
 			bg.generateExpression(stmt.Value)
-			bg.rangeCheckIfTyped(bg.stateVarTypes[target.Member])
+			bg.rangeCheckIfTyped(bg.expressionTypeName(target))
 			bg.emitPushInt(int64(slot))
 			bg.emit(OP_SSTORE)
 		} else {
@@ -586,8 +615,8 @@ func (bg *BytecodeGenerator) tryGenerateIndexAssign(stmt *AssignStmt) bool {
 		return false
 	}
 	bg.generateExpression(stmt.Value) // [value]
-	bg.rangeCheckIfTyped(bg.stateVarTypes[bg.resolveIndexedTargetName(idx)])
-	bg.emitIndexedSlot(idx)          // [value, slot]
+	bg.rangeCheckIfTyped(bg.expressionTypeName(idx))
+	bg.emitIndexedSlot(idx) // [value, slot]
 	bg.emit(OP_SSTORE)
 	return true
 }
@@ -675,14 +704,16 @@ func (bg *BytecodeGenerator) generateCompoundAssignStmt(stmt *CompoundAssignStmt
 	case "%=":
 		bg.emit(OP_MOD)
 	}
-	// KSP-F2: range-check del resultado si el target de estado es u64/u128
+	// Enforce the declared width for state and local integer targets.
 	switch t := stmt.Target.(type) {
 	case *Identifier:
-		bg.rangeCheckIfTyped(bg.stateVarTypes[t.Name])
-	case *MemberExpr:
-		if m, ok := t.Object.(*Identifier); ok && m.Name == "self" {
-			bg.rangeCheckIfTyped(bg.stateVarTypes[t.Member])
+		if _, isLocal := bg.varSlots[t.Name]; isLocal {
+			bg.rangeCheckIfTyped(bg.varTypes[t.Name])
+		} else {
+			bg.rangeCheckIfTyped(bg.stateVarTypes[t.Name])
 		}
+	case *MemberExpr:
+		bg.rangeCheckIfTyped(bg.expressionTypeName(t))
 	}
 	store()
 }
@@ -690,10 +721,11 @@ func (bg *BytecodeGenerator) generateCompoundAssignStmt(stmt *CompoundAssignStmt
 func (bg *BytecodeGenerator) generateReturnStmt(stmt *ReturnStmt) {
 	if stmt.Value != nil {
 		bg.generateExpression(stmt.Value)
+		bg.rangeCheckIfTyped(bg.returnType)
 		bg.emitPushInt(0) // offset del retorno
 		bg.emit(OP_MSTORE)
 		bg.emitPushInt(32) // size
-		bg.emitPushInt(0)   // offset (tope)
+		bg.emitPushInt(0)  // offset (tope)
 	} else {
 		bg.emitPushInt(0)
 		bg.emitPushInt(0)
@@ -708,7 +740,7 @@ func (bg *BytecodeGenerator) generateIfStmt(stmt *IfStmt) {
 	endLabel := bg.createLabel("endif")
 
 	bg.generateExpression(stmt.Condition)
-	bg.emit(OP_ISZERO)          // cond == false → saltar a else
+	bg.emit(OP_ISZERO) // cond == false → saltar a else
 	bg.emitJumpIf(elseLabel)
 
 	bg.generateBlock(stmt.ThenBranch)
@@ -868,7 +900,8 @@ func (bg *BytecodeGenerator) generateExpression(expr Expression) {
 	case *IndexExpr:
 		bg.generateIndexExpr(e)
 	case *CastExpr:
-		bg.generateExpression(e.Value) // cast u256/address: no-op en runtime
+		bg.generateExpression(e.Value) // el cast no cambia la palabra EVM
+		bg.rangeCheckIfTyped(typeNameOf(e.TargetType))
 	case *RangeExpr:
 		bg.addError("range solo dentro de loop")
 		bg.emitPushInt(0)
@@ -1053,14 +1086,17 @@ func (bg *BytecodeGenerator) generateBinaryExpr(expr *BinaryExpr) {
 		bg.generateExpression(expr.Left)
 		bg.generateExpression(expr.Right)
 		bg.emitKSMAdd()
+		bg.rangeCheckIfTyped(bg.expressionTypeName(expr))
 	case "-":
 		bg.generateExpression(expr.Left)
 		bg.generateExpression(expr.Right)
 		bg.emitKSMSub()
+		bg.rangeCheckIfTyped(bg.expressionTypeName(expr))
 	case "*":
 		bg.generateExpression(expr.Left)
 		bg.generateExpression(expr.Right)
 		bg.emitKSMMul()
+		bg.rangeCheckIfTyped(bg.expressionTypeName(expr))
 	default:
 		bg.generateExpression(expr.Left)
 		bg.generateExpression(expr.Right)
@@ -1100,6 +1136,9 @@ func (bg *BytecodeGenerator) generateBinaryExpr(expr *BinaryExpr) {
 			bg.addError("operador no soportado: " + expr.Operator)
 			bg.emitPushInt(0)
 		}
+		if expr.Operator == "/" || expr.Operator == "%" {
+			bg.rangeCheckIfTyped(bg.expressionTypeName(expr))
+		}
 	}
 }
 
@@ -1135,11 +1174,11 @@ func (bg *BytecodeGenerator) emitKSMMul() {
 
 	bg.emit(OP_DUP2) // [a, b, a]
 	bg.emit(OP_DUP2) // [a, b, a, b]
-	bg.emit(OP_MUL)   // [a, b, prod]
+	bg.emit(OP_MUL)  // [a, b, prod]
 
 	// a == 0 → prod = 0 → sin overflow → saltar el chequeo
-	bg.emit(OP_DUP3)    // [a, b, prod, a]
-	bg.emit(OP_ISZERO)  // [a, b, prod, a==0?]
+	bg.emit(OP_DUP3)   // [a, b, prod, a]
+	bg.emit(OP_ISZERO) // [a, b, prod, a==0?]
 	bg.emitJumpIf(okLabel)
 
 	// a ≠ 0: prod/a debe ser b
@@ -1212,14 +1251,14 @@ func (bg *BytecodeGenerator) generateExtCallOp(args []Expression) {
 	}
 
 	// CALL — pila bottom→top: [retSize, retOff, inSize, inOff, value, to, gas]
-	bg.emitPushInt(32)                             // retSize: una palabra
-	bg.emitPushU64(callRetScratch)                 // retOff
+	bg.emitPushInt(32)                              // retSize: una palabra
+	bg.emitPushU64(callRetScratch)                  // retOff
 	bg.emitPushInt(int64(32 * (1 + len(callArgs)))) // inSize
-	bg.emitPushU64(callScratch)                    // inOff
-	bg.emitPushInt(0)                              // value
-	bg.generateExpression(args[0])                 // to: dirección cruda del contrato
-	bg.emitPushInt(2000000)                        // gas
-	bg.emit(OP_CALL)                               // [ok]
+	bg.emitPushU64(callScratch)                     // inOff
+	bg.emitPushInt(0)                               // value
+	bg.generateExpression(args[0])                  // to: dirección cruda del contrato
+	bg.emitPushInt(2000000)                         // gas
+	bg.emit(OP_CALL)                                // [ok]
 
 	// fallo del llamado = revert del llamador (KSM)
 	bg.emit(OP_ISZERO)
@@ -1259,8 +1298,8 @@ func (bg *BytecodeGenerator) generateExtCreate(args []Expression) {
 	// CREATE — pila bottom→top: [value, offset, size] (value se popea primero)
 	bg.emitPushInt(int64(len(code)))
 	bg.emitPushU64(createCodeScratch)
-	bg.emitPushInt(0)   // value
-	bg.emit(OP_CREATE)  // [dirección del nuevo contrato]
+	bg.emitPushInt(0)  // value
+	bg.emit(OP_CREATE) // [dirección del nuevo contrato]
 }
 
 // emitBytesToMemory escribe un blob de bytes a memoria por palabras de 32
@@ -1303,19 +1342,19 @@ func (bg *BytecodeGenerator) generateSecQsh(args []Expression) {
 	bg.emit(OP_QSH)
 }
 
-// emitRangeCheck (KSP-F2: u64/u128): trapa si el valor en el tope no cabe
+// emitRangeCheck: trapa si el valor en el tope no cabe en los bits del tipo
 // en `bits`. Pila: [v] → [v] (el valor se conserva; solo salta al trap si
 // v >= 2^bits).
 func (bg *BytecodeGenerator) emitRangeCheck(bits uint) {
 	max := new(big.Int).Lsh(big.NewInt(1), bits) // 2^bits
-	bg.emit(OP_DUP1)      // [v, v]
-	bg.emitPush(max)      // [v, v, 2^bits]
-	bg.emit(OP_GT)        // a=top=2^bits > b=v → v < 2^bits ✓
-	bg.emit(OP_ISZERO)    // v >= 2^bits → 1 → trap
+	bg.emit(OP_DUP1)                             // [v, v]
+	bg.emitPush(max)                             // [v, v, 2^bits]
+	bg.emit(OP_GT)                               // a=top=2^bits > b=v → v < 2^bits ✓
+	bg.emit(OP_ISZERO)                           // v >= 2^bits → 1 → trap
 	bg.emitTrapCheck()
 }
 
-// rangeCheckIfTyped aplica range-check cuando el tipo declarado es u64/u128.
+// rangeCheckIfTyped aplica range-check a los tipos unsigned estrechos.
 func (bg *BytecodeGenerator) rangeCheckIfTyped(typeName string) {
 	if bits, ok := typeMaxBits[typeName]; ok {
 		bg.emitRangeCheck(bits)
@@ -1328,6 +1367,166 @@ func typeNameOf(t TypeNode) string {
 		return ""
 	}
 	return t.TypeName()
+}
+
+// expressionTypeName recovers the scalar type needed to enforce narrow
+// unsigned ranges at arithmetic and value sinks in generated bytecode.
+func (bg *BytecodeGenerator) expressionTypeName(expr Expression) string {
+	switch e := expr.(type) {
+	case *IntegerLiteral:
+		return "u256"
+	case *AddressLiteral:
+		return "address"
+	case *BoolLiteral:
+		return "bool"
+	case *Identifier:
+		if _, ok := bg.varSlots[e.Name]; ok {
+			return bg.varTypes[e.Name]
+		}
+		return bg.stateVarTypes[e.Name]
+	case *CastExpr:
+		return typeNameOf(e.TargetType)
+	case *UnaryExpr:
+		if e.Operator == "!" {
+			return "bool"
+		}
+		return bg.expressionTypeName(e.Operand)
+	case *BinaryExpr:
+		switch e.Operator {
+		case "==", "!=", "<", ">", "<=", ">=", "&&", "||":
+			return "bool"
+		}
+		left, right := bg.expressionTypeName(e.Left), bg.expressionTypeName(e.Right)
+		if _, literal := integerConstant(e.Left); literal {
+			return right
+		}
+		if _, literal := integerConstant(e.Right); literal {
+			return left
+		}
+		if left == right {
+			return left
+		}
+	case *MemberExpr:
+		base, ok := e.Object.(*Identifier)
+		if !ok {
+			return ""
+		}
+		switch base.Name {
+		case "self":
+			if e.Member == "address" {
+				return "address"
+			}
+			if e.Member == "balance" {
+				return "u256"
+			}
+			return bg.stateVarTypes[e.Member]
+		case "msg":
+			switch e.Member {
+			case "sender":
+				return "address"
+			case "gas":
+				return "u64"
+			case "value":
+				return "u256"
+			}
+		case "block":
+			switch e.Member {
+			case "number", "timestamp":
+				return "u64"
+			case "coinbase":
+				return "address"
+			case "difficulty", "gaslimit":
+				return "u256"
+			}
+		case "tx":
+			if e.Member == "origin" {
+				return "address"
+			}
+			if e.Member == "gasprice" {
+				return "u256"
+			}
+		}
+	case *IndexExpr:
+		return typeNameOf(bg.targetTypeNode(e))
+	case *CallExpr:
+		if member, ok := e.Function.(*MemberExpr); ok {
+			if base, ok := member.Object.(*Identifier); ok {
+				switch base.Name {
+				case "ext":
+					if member.Member == "create" {
+						return "address"
+					}
+					if member.Member == "call" {
+						return "u256"
+					}
+				case "sec":
+					if member.Member == "qsh" {
+						return "u256"
+					}
+				case "precompiled":
+					switch member.Member {
+					case "getStake", "beaconRoot", "beaconHeight":
+						return "u256"
+					case "isValidator", "distributeFees":
+						return "bool"
+					}
+				}
+			}
+		}
+		if ident, ok := e.Function.(*Identifier); ok && bg.contract != nil {
+			for _, fn := range bg.contract.Functions {
+				if fn.Name == ident.Name {
+					return typeNameOf(fn.ReturnType)
+				}
+			}
+		}
+	case *StringLiteral:
+		return "string"
+	}
+	return ""
+}
+
+func (bg *BytecodeGenerator) targetTypeNode(expr Expression) TypeNode {
+	switch e := expr.(type) {
+	case *Identifier:
+		if _, ok := bg.varSlots[e.Name]; ok {
+			return &PrimitiveType{Name: bg.varTypes[e.Name]}
+		}
+		return bg.stateTypeNode(e.Name)
+	case *MemberExpr:
+		if base, ok := e.Object.(*Identifier); ok && base.Name == "self" {
+			if e.Member == "address" {
+				return &PrimitiveType{Name: "address"}
+			}
+			if e.Member == "balance" {
+				return &PrimitiveType{Name: "u256"}
+			}
+			return bg.stateTypeNode(e.Member)
+		}
+	case *IndexExpr:
+		parent := bg.targetTypeNode(e.Object)
+		switch container := parent.(type) {
+		case *MapType:
+			return container.ValueType
+		case *VecType:
+			return container.ElementType
+		}
+	case *CastExpr:
+		return e.TargetType
+	}
+	return nil
+}
+
+func (bg *BytecodeGenerator) stateTypeNode(name string) TypeNode {
+	if bg.contract == nil || bg.contract.State == nil {
+		return nil
+	}
+	for _, state := range bg.contract.State.Variables {
+		if state.Name == name {
+			return state.Type
+		}
+	}
+	return nil
 }
 
 // ---------------- derivación de índices (KSP-F3) ----------------
@@ -1530,7 +1729,7 @@ var opcodeNames = map[Opcode]string{
 	OP_CALLER: "CALLER", OP_CALLVALUE: "CALLVALUE",
 	OP_CALLDATALOAD: "CALLDATALOAD", OP_CALLDATASIZE: "CALLDATASIZE",
 	OP_CALLDATACOPY: "CALLDATACOPY", OP_CODESIZE: "CODESIZE",
-	OP_CODECOPY: "CODECOPY",
+	OP_CODECOPY:  "CODECOPY",
 	OP_BLOCKHASH: "BLOCKHASH", OP_COINBASE: "COINBASE",
 	OP_TIMESTAMP: "TIMESTAMP", OP_NUMBER: "NUMBER",
 	OP_DIFFICULTY: "DIFFICULTY", OP_GASLIMIT: "GASLIMIT",
@@ -1541,9 +1740,9 @@ var opcodeNames = map[Opcode]string{
 	OP_LOG0: "LOG0", OP_LOG1: "LOG1", OP_LOG2: "LOG2",
 	OP_LOG3: "LOG3", OP_LOG4: "LOG4",
 	OP_GETSTAKE: "GETSTAKE", OP_ISVALIDATOR: "ISVALIDATOR",
-	OP_DISTRIBUTEFEES: "DISTRIBUTEFEES",
+	OP_DISTRIBUTEFEES:   "DISTRIBUTEFEES",
 	OP_GETVALIDATORINFO: "GETVALIDATORINFO",
-	OP_CREATE: "CREATE", OP_CALL: "CALL", OP_CALLCODE: "CALLCODE",
+	OP_CREATE:           "CREATE", OP_CALL: "CALL", OP_CALLCODE: "CALLCODE",
 	OP_RETURN: "RETURN", OP_DELEGATECALL: "DELEGATECALL",
 	OP_STATICCALL: "STATICCALL", OP_REVERT: "REVERT",
 	OP_INVALID: "INVALID", OP_SELFDESTRUCT: "SELFDESTRUCT",
@@ -1567,6 +1766,7 @@ func jsonMarshal(v interface{}) ([]byte, error) {
 // pushFrame/popFrame: el frame se reinicia por función (cada dispatch limpia).
 func (bg *BytecodeGenerator) pushFrame() {
 	bg.varSlots = make(map[string]uint64)
+	bg.varTypes = make(map[string]string)
 	bg.frameNext = frameBase
 }
 
@@ -1633,7 +1833,7 @@ func (bg *BytecodeGenerator) tryGenerateCompoundIndexAssign(stmt *CompoundAssign
 		bg.emit(OP_MOD)
 	}
 	// range-check del resultado por tipo del estado raíz
-	bg.rangeCheckIfTyped(bg.stateVarTypes[bg.resolveIndexedTargetName(idx)])
+	bg.rangeCheckIfTyped(bg.expressionTypeName(idx))
 	// re-derivar slot y guardar
 	bg.emitIndexedSlot(idx) // [new, slot]
 	bg.emit(OP_SSTORE)

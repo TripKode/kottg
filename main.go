@@ -15,6 +15,10 @@ import (
 const VERSION = "1.0.0"
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "check" {
+		os.Exit(runCheck(os.Args[2:]))
+	}
+
 	// Define command-line flags
 	inputFile := flag.String("input", "", "Input kottg source file (.kg)")
 	outputFile := flag.String("output", "", "Output bytecode file (default: <input>.bin)")

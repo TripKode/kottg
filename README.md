@@ -43,7 +43,7 @@ git clone https://github.com/kodechain/kottg.git
 cd kottg
 
 # Build the compiler
-go build -o kottg main.go
+go build -o kottg .
 
 # Verify installation
 ./kottg -version
@@ -60,6 +60,28 @@ kottg -version
 ```
 
 ## Quick Start
+
+### Check a contract and get located diagnostics
+
+Run semantic checks before producing bytecode:
+
+```bash
+kottg check --json contracts/SimpleStorage.kg
+kottg check --json --effects-policy examples/SimpleStorage.effects.json contracts/SimpleStorage.kg
+```
+
+Schema version 1 writes only JSON to stdout and includes `ok`, `bytecodeSize` (sum of generated contract artifacts), `gasEstimate`, `diagnostics`, and an `effects` record per function, modifier, and initializer. Each effect record includes its generated `bytecodeSize` when available, a `gasEstimate`, and a `delta`. Gas is reported as `unknown` with a reason because Kottg has no validated static gas model for state-dependent execution. Delta is `not_compared` until a baseline is provided. Diagnostics include stable codes and source spans (`file`, line, and column).
+
+Capture a successful result and compare a later revision:
+
+```bash
+kottg check --json contracts/SimpleStorage.kg > build/baseline.json
+kottg check --json --baseline build/baseline.json contracts/SimpleStorage.kg
+```
+
+The comparison reports added/removed effects, bytecode-size changes, new functions, and removed functions. Effect policies set an upper bound per declaration; omitted declarations allow no effects, while `unknown` can never be granted. The example policy is in [`examples/SimpleStorage.effects.json`](examples/SimpleStorage.effects.json).
+
+Effects are compile-time analysis and policy checks. They do not sandbox arbitrary bytecode at VM runtime. Numeric types require exact matches; integer literals are accepted when they fit the destination type, and conversions between numeric types and `address` must be explicit. Signed integer types are rejected until the VM backend implements signed arithmetic and bounds checks.
 
 ### 1. Write Your First Contract
 
@@ -564,7 +586,7 @@ go test -cover ./...
 
 ```bash
 # Build for current platform
-go build -o kottg main.go
+go build -o kottg .
 
 # Build for different platforms
 GOOS=linux GOARCH=amd64 go build -o kottg-linux-amd64

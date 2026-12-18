@@ -7,17 +7,21 @@ import (
 
 // Parser converts tokens into an Abstract Syntax Tree
 type Parser struct {
-	lexer      *Lexer
-	curToken   Token
-	peekToken  Token
-	errors     []string
+	lexer       *Lexer
+	curToken    Token
+	peekToken   Token
+	errors      []string
+	diagnostics []Diagnostic
+	spans       map[Node]SourceSpan
 }
 
 // NewParser creates a new parser
 func NewParser(lexer *Lexer) *Parser {
 	p := &Parser{
-		lexer:  lexer,
-		errors: []string{},
+		lexer:       lexer,
+		errors:      []string{},
+		diagnostics: []Diagnostic{},
+		spans:       make(map[Node]SourceSpan),
 	}
 	// Read two tokens to initialize curToken and peekToken
 	p.nextToken()
@@ -28,6 +32,18 @@ func NewParser(lexer *Lexer) *Parser {
 // Errors returns the list of parsing errors
 func (p *Parser) Errors() []string {
 	return p.errors
+}
+
+// Diagnostics returns parsing errors with stable codes and source locations.
+func (p *Parser) Diagnostics() []Diagnostic {
+	return cloneDiagnostics(p.diagnostics)
+}
+
+func (p *Parser) markNode(node Node, start, end Token) {
+	if node == nil {
+		return
+	}
+	p.spans[node] = spanFromTokens(start, end)
 }
 
 // nextToken advances to the next token
@@ -58,15 +74,20 @@ func (p *Parser) expectPeek(t TokenType) bool {
 
 // peekError adds error for unexpected peek token
 func (p *Parser) peekError(t TokenType) {
-	msg := fmt.Sprintf("Line %d:%d - expected next token to be %s, got %s instead",
-		p.peekToken.Line, p.peekToken.Column, t, p.peekToken.Type)
+	message := fmt.Sprintf("expected next token to be %s, got %s instead",
+		TokenTypeString(t), TokenTypeString(p.peekToken.Type))
+	msg := fmt.Sprintf("Line %d:%d - %s", p.peekToken.Line, p.peekToken.Column, message)
 	p.errors = append(p.errors, msg)
+	span := spanFromTokens(p.peekToken, p.peekToken)
+	p.diagnostics = append(p.diagnostics, Diagnostic{Code: "syntax.expected-token", Severity: "error", Message: message, Span: &span})
 }
 
 // addError adds a generic error message
 func (p *Parser) addError(msg string) {
 	fullMsg := fmt.Sprintf("Line %d:%d - %s", p.curToken.Line, p.curToken.Column, msg)
 	p.errors = append(p.errors, fullMsg)
+	span := spanFromTokens(p.curToken, p.curToken)
+	p.diagnostics = append(p.diagnostics, Diagnostic{Code: "syntax.unexpected-token", Severity: "error", Message: msg, Span: &span})
 }
 
 // ===========================
@@ -75,10 +96,13 @@ func (p *Parser) addError(msg string) {
 
 // ParseProgram parses the entire program
 func (p *Parser) ParseProgram() *Program {
+	start := p.curToken
 	program := &Program{
 		Contracts: []*ContractDecl{},
 		Structs:   []*StructDecl{},
+		Spans:     p.spans,
 	}
+	p.markNode(program, start, start)
 
 	for !p.curTokenIs(TOKEN_EOF) {
 		switch p.curToken.Type {
@@ -93,11 +117,15 @@ func (p *Parser) ParseProgram() *Program {
 				program.Structs = append(program.Structs, structDecl)
 			}
 		default:
-			p.addError(fmt.Sprintf("unexpected token at top level: %s", p.curToken.Type))
+			p.addError(fmt.Sprintf("unexpected token at top level: %s", TokenTypeString(p.curToken.Type)))
 		}
 		p.nextToken()
 	}
 
+	program.Spans = p.spans
+	if p.curToken.Type == TOKEN_EOF {
+		p.markNode(program, start, p.curToken)
+	}
 	return program
 }
 
@@ -107,8 +135,9 @@ func (p *Parser) ParseProgram() *Program {
 
 // parseContract parses a contract declaration
 func (p *Parser) parseContract() *ContractDecl {
+	start := p.curToken
 	if !p.curTokenIs(TOKEN_CONTRACT) {
-		p.addError(fmt.Sprintf("expected 'contract', got %s", p.curToken.Type))
+		p.addError(fmt.Sprintf("expected 'contract', got %s", TokenTypeString(p.curToken.Type)))
 		return nil
 	}
 
@@ -171,16 +200,19 @@ func (p *Parser) parseContract() *ContractDecl {
 			}
 			p.nextToken()
 		default:
-			p.addError(fmt.Sprintf("unexpected token in contract body: %s", p.curToken.Type))
+			p.addError(fmt.Sprintf("unexpected token in contract body: %s", TokenTypeString(p.curToken.Type)))
 			p.nextToken()
 		}
 	}
 
+	p.markNode(contract, start, p.curToken)
 	return contract
 }
 
 // parseStateBlock parses the state block
 func (p *Parser) parseStateBlock() *StateBlock {
+	start := p.curToken
+	last := start
 	state := &StateBlock{
 		Variables: []*StateVariable{},
 	}
@@ -195,38 +227,46 @@ func (p *Parser) parseStateBlock() *StateBlock {
 	for !p.curTokenIs(TOKEN_RBRACE) && !p.curTokenIs(TOKEN_EOF) {
 		// Stop if we encounter a keyword that starts a new section
 		if p.curTokenIs(TOKEN_EVENT) || p.curTokenIs(TOKEN_STRUCT) ||
-		   p.curTokenIs(TOKEN_INIT) || p.curTokenIs(TOKEN_FN) ||
-		   p.curTokenIs(TOKEN_PUB) || p.curTokenIs(TOKEN_PRIV) ||
-		   p.curTokenIs(TOKEN_VIEW) || p.curTokenIs(TOKEN_REQUIRE) {
+			p.curTokenIs(TOKEN_INIT) || p.curTokenIs(TOKEN_FN) ||
+			p.curTokenIs(TOKEN_PUB) || p.curTokenIs(TOKEN_PRIV) ||
+			p.curTokenIs(TOKEN_VIEW) || p.curTokenIs(TOKEN_REQUIRE) {
 			// Stop parsing state variables, don't advance
+			p.markNode(state, start, last)
 			return state
 		}
 
 		// Check if this looks like a state variable (identifier followed by colon)
 		if p.curTokenIs(TOKEN_IDENT) && p.peekTokenIs(TOKEN_COLON) {
+			varStart := p.curToken
 			varName := p.curToken.Literal
 			p.nextToken() // move to colon
 			p.nextToken() // move to type
 
 			varType := p.parseType()
 			if varType != nil {
-				state.Variables = append(state.Variables, &StateVariable{
+				variable := &StateVariable{
 					Name: varName,
 					Type: varType,
-				})
+				}
+				p.markNode(variable, varStart, p.curToken)
+				state.Variables = append(state.Variables, variable)
 			}
+			last = p.curToken
 			p.nextToken()
 		} else {
 			// Not a state variable, stop
+			p.markNode(state, start, last)
 			return state
 		}
 	}
 
+	p.markNode(state, start, last)
 	return state
 }
 
 // parseInitFunction parses the init (constructor) function
 func (p *Parser) parseInitFunction() *InitFunction {
+	start := p.curToken
 	init := &InitFunction{}
 
 	// Expect opening paren
@@ -245,11 +285,13 @@ func (p *Parser) parseInitFunction() *InitFunction {
 	// Parse body
 	init.Body = p.parseBlockStatement()
 
+	p.markNode(init, start, p.curToken)
 	return init
 }
 
 // parseFunction parses a function declaration
 func (p *Parser) parseFunction() *Function {
+	start := p.curToken
 	fn := &Function{
 		Parameters: []*Parameter{},
 		Modifiers:  []string{},
@@ -304,11 +346,13 @@ func (p *Parser) parseFunction() *Function {
 	}
 	fn.Body = p.parseBlockStatement()
 
+	p.markNode(fn, start, p.curToken)
 	return fn
 }
 
 // parseModifier parses a require modifier
 func (p *Parser) parseModifier() *ModifierDecl {
+	start := p.curToken
 	modifier := &ModifierDecl{}
 
 	// Skip 'require'
@@ -336,11 +380,13 @@ func (p *Parser) parseModifier() *ModifierDecl {
 	}
 	modifier.Body = p.parseBlockStatement()
 
+	p.markNode(modifier, start, p.curToken)
 	return modifier
 }
 
 // parseEvent parses an event declaration
 func (p *Parser) parseEvent() *EventDecl {
+	start := p.curToken
 	event := &EventDecl{
 		Fields: []*EventField{},
 	}
@@ -360,6 +406,7 @@ func (p *Parser) parseEvent() *EventDecl {
 	p.nextToken()
 	for !p.curTokenIs(TOKEN_RBRACE) && !p.curTokenIs(TOKEN_EOF) {
 		if p.curTokenIs(TOKEN_IDENT) {
+			fieldStart := p.curToken
 			field := &EventField{}
 			field.Name = p.curToken.Literal
 
@@ -378,16 +425,19 @@ func (p *Parser) parseEvent() *EventDecl {
 				field.Indexed = true
 			}
 
+			p.markNode(field, fieldStart, p.curToken)
 			event.Fields = append(event.Fields, field)
 		}
 		p.nextToken()
 	}
 
+	p.markNode(event, start, p.curToken)
 	return event
 }
 
 // parseStruct parses a struct declaration
 func (p *Parser) parseStruct() *StructDecl {
+	start := p.curToken
 	structDecl := &StructDecl{
 		Fields: []*StructField{},
 	}
@@ -407,6 +457,7 @@ func (p *Parser) parseStruct() *StructDecl {
 	p.nextToken()
 	for !p.curTokenIs(TOKEN_RBRACE) && !p.curTokenIs(TOKEN_EOF) {
 		if p.curTokenIs(TOKEN_IDENT) {
+			fieldStart := p.curToken
 			field := &StructField{}
 			field.Name = p.curToken.Literal
 
@@ -419,11 +470,13 @@ func (p *Parser) parseStruct() *StructDecl {
 			p.nextToken()
 			field.Type = p.parseType()
 
+			p.markNode(field, fieldStart, p.curToken)
 			structDecl.Fields = append(structDecl.Fields, field)
 		}
 		p.nextToken()
 	}
 
+	p.markNode(structDecl, start, p.curToken)
 	return structDecl
 }
 
@@ -439,12 +492,14 @@ func (p *Parser) parseParameterList() []*Parameter {
 
 	// First parameter
 	if p.curTokenIs(TOKEN_IDENT) {
+		paramStart := p.curToken
 		param := &Parameter{Name: p.curToken.Literal}
 		if !p.expectPeek(TOKEN_COLON) {
 			return nil
 		}
 		p.nextToken()
 		param.Type = p.parseType()
+		p.markNode(param, paramStart, p.curToken)
 		params = append(params, param)
 	}
 
@@ -454,12 +509,14 @@ func (p *Parser) parseParameterList() []*Parameter {
 		p.nextToken() // move to param name
 
 		if p.curTokenIs(TOKEN_IDENT) {
+			paramStart := p.curToken
 			param := &Parameter{Name: p.curToken.Literal}
 			if !p.expectPeek(TOKEN_COLON) {
 				return nil
 			}
 			p.nextToken()
 			param.Type = p.parseType()
+			p.markNode(param, paramStart, p.curToken)
 			params = append(params, param)
 		}
 	}
@@ -477,6 +534,13 @@ func (p *Parser) parseParameterList() []*Parameter {
 
 // parseType parses a type annotation
 func (p *Parser) parseType() TypeNode {
+	start := p.curToken
+	typeNode := p.parseTypeInner()
+	p.markNode(typeNode, start, p.curToken)
+	return typeNode
+}
+
+func (p *Parser) parseTypeInner() TypeNode {
 	switch p.curToken.Type {
 	case TOKEN_VEC:
 		return p.parseVecType()
@@ -528,6 +592,7 @@ func (p *Parser) parseMapType() TypeNode {
 
 // parseBlockStatement parses a block of statements
 func (p *Parser) parseBlockStatement() *BlockStmt {
+	start := p.curToken
 	block := &BlockStmt{
 		Statements: []Statement{},
 	}
@@ -542,11 +607,19 @@ func (p *Parser) parseBlockStatement() *BlockStmt {
 		p.nextToken()
 	}
 
+	p.markNode(block, start, p.curToken)
 	return block
 }
 
 // parseStatement parses a single statement
 func (p *Parser) parseStatement() Statement {
+	start := p.curToken
+	stmt := p.parseStatementInner()
+	p.markNode(stmt, start, p.curToken)
+	return stmt
+}
+
+func (p *Parser) parseStatementInner() Statement {
 	switch p.curToken.Type {
 	case TOKEN_LET:
 		return p.parseLetStatement()
@@ -724,6 +797,7 @@ func (p *Parser) parseEmitStatement() Statement {
 	p.nextToken()
 	for !p.curTokenIs(TOKEN_RBRACE) && !p.curTokenIs(TOKEN_EOF) {
 		if p.curTokenIs(TOKEN_IDENT) {
+			fieldStart := p.curToken
 			field := &EmitField{}
 			field.Name = p.curToken.Literal
 
@@ -736,6 +810,7 @@ func (p *Parser) parseEmitStatement() Statement {
 			p.nextToken()
 			field.Value = p.parseExpression(PRECEDENCE_LOWEST)
 
+			p.markNode(field, fieldStart, p.curToken)
 			stmt.Fields = append(stmt.Fields, field)
 
 			// Check for comma
@@ -831,6 +906,7 @@ func (p *Parser) parseMatchStatement() Statement {
 	// Parse match arms
 	p.nextToken()
 	for !p.curTokenIs(TOKEN_RBRACE) && !p.curTokenIs(TOKEN_EOF) {
+		armStart := p.curToken
 		arm := &MatchArm{}
 		arm.Pattern = p.parseExpression(PRECEDENCE_LOWEST)
 
@@ -843,6 +919,7 @@ func (p *Parser) parseMatchStatement() Statement {
 		}
 
 		arm.Body = p.parseBlockStatement()
+		p.markNode(arm, armStart, p.curToken)
 		stmt.Arms = append(stmt.Arms, arm)
 
 		p.nextToken()
@@ -937,6 +1014,14 @@ func (p *Parser) curPrecedence() int {
 
 // parseExpression parses expressions using Pratt parsing
 func (p *Parser) parseExpression(precedence int) Expression {
+	start := p.curToken
+	expr := p.parseExpressionInner(precedence)
+	p.markNode(expr, start, p.curToken)
+	return expr
+}
+
+func (p *Parser) parseExpressionInner(precedence int) Expression {
+	start := p.curToken
 	// Parse prefix expression
 	var leftExp Expression
 
@@ -961,9 +1046,10 @@ func (p *Parser) parseExpression(precedence int) Expression {
 	case TOKEN_VEC:
 		leftExp = p.parseVecLiteral()
 	default:
-		p.addError(fmt.Sprintf("no prefix parse function for %s", p.curToken.Type))
+		p.addError(fmt.Sprintf("no prefix parse function for %s", TokenTypeString(p.curToken.Type)))
 		return nil
 	}
+	p.markNode(leftExp, start, p.curToken)
 
 	// Parse infix expressions
 	for !p.peekTokenIs(TOKEN_EOF) && precedence < p.peekPrecedence() {
@@ -991,6 +1077,7 @@ func (p *Parser) parseExpression(precedence int) Expression {
 		default:
 			return leftExp
 		}
+		p.markNode(leftExp, start, p.curToken)
 	}
 
 	return leftExp
@@ -1114,7 +1201,7 @@ func (p *Parser) parseMemberExpression(object Expression) Expression {
 	if p.peekTokenIs(TOKEN_IDENT) || p.peekTokenIs(TOKEN_ADDRESS) {
 		p.nextToken()
 	} else {
-		p.addError(fmt.Sprintf("expected member name after '.', got %s", p.peekToken.Type))
+		p.addError(fmt.Sprintf("expected member name after '.', got %s", TokenTypeString(p.peekToken.Type)))
 		return nil
 	}
 

@@ -6,7 +6,7 @@ require tc_node_validator_v2 v0.0.0
 
 require (
 	github.com/cloudflare/circl v1.6.1 // indirect
-	golang.org/x/sys v0.36.0 // indirect
+	golang.org/x/sys v0.36.0
 )
 
-replace tc_node_validator_v2 => ../kodechain-engine
+replace tc_node_validator_v2 => ../kodechain
