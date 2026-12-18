@@ -58,7 +58,9 @@ go vet ./...
 make ci
 ```
 
-`make ci` is the routine compiler gate. The Windows cold-localnet E2E has passed locally and can be run with `make e2e-localnet`; its hosted Windows workflow is manual-only and has not been run on GitHub while hosted runner minutes are being conserved.
+`make ci` is the routine compiler gate. Run the full localnet check in a disposable Linux container with `make e2e-localnet-docker`; this is the preferred local E2E path. The native Windows runner remains available with `make e2e-localnet`, and its hosted Windows workflow is manual-only and has not been run on GitHub while hosted runner minutes are being conserved.
+
+Docker Desktop or Docker Engine and the sibling `../kodechain` checkout are required for the container run. It uses read-only Go source mounts, keeps generated keys in a temporary in-container `.local` filesystem, exposes no localnet ports to the host, and removes the container when the run ends.
 
 ## License
 

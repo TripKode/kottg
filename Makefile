@@ -57,12 +57,15 @@ test:
 	go test ./...
 
 # Required semantic, compiler and contract gates used by CI.
-.PHONY: check-contracts e2e-localnet ci
+.PHONY: check-contracts e2e-localnet e2e-localnet-docker ci
 check-contracts:
 	go run ./cmd/checkcontracts
 
 e2e-localnet:
 	go run ./cmd/localnet-e2e
+
+e2e-localnet-docker:
+	go run ./cmd/e2e-localnet-docker
 
 ci: test vet check-contracts
 
@@ -144,6 +147,7 @@ help:
 	@echo "  install        Install globally"
 	@echo "  test           Run tests"
 	@echo "  test-coverage  Run tests with coverage"
+	@echo "  e2e-localnet-docker  Run cold localnet E2E in a disposable container"
 	@echo "  clean          Clean build artifacts"
 	@echo "  examples       Compile example contracts"
 	@echo "  demo           Show usage demo"

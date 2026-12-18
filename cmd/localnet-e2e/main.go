@@ -1,4 +1,4 @@
-//go:build windows
+//go:build windows || linux
 
 // Command localnet-e2e performs a cold Kottg deployment and VM run against an
 // isolated KodeChain localnet using disposable localnet identities.
@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -136,8 +137,12 @@ func run() (resultErr error) {
 			resultErr = err
 		}
 	}()
-	nodeExe := filepath.Join(workDir, "kodechain-node-validator.exe")
-	kottgExe := filepath.Join(workDir, "kottg.exe")
+	exeSuffix := ""
+	if runtime.GOOS == "windows" {
+		exeSuffix = ".exe"
+	}
+	nodeExe := filepath.Join(workDir, "kodechain-node-validator"+exeSuffix)
+	kottgExe := filepath.Join(workDir, "kottg"+exeSuffix)
 	if err := runCommand(engineRoot, nil, nil, "go", "build", "-o", nodeExe, "main.go"); err != nil {
 		return fmt.Errorf("build KodeChain node: %w", err)
 	}
