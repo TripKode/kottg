@@ -5,6 +5,7 @@ Official Visual Studio Code extension for the Kottg programming language - KodeC
 ## Features
 
 - **Syntax Highlighting** - Full syntax highlighting for Kottg language
+- **Theme-aware language icon** - Kottg logo for light and dark VS Code themes
 - **Code Snippets** - Quick snippets for common patterns
 - **Auto-completion** - IntelliSense support
 - **Bracket Matching** - Automatic bracket and quote pairing

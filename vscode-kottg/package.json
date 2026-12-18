@@ -16,7 +16,7 @@
         "blockchain",
         "smart contracts"
     ],
-    "icon": "icon.png",
+    "icon": "icons/kottg-light.png",
     "contributes": {
         "languages": [
             {
@@ -28,6 +28,10 @@
                 "extensions": [
                     ".kg"
                 ],
+                "icon": {
+                    "light": "./icons/kottg-light.png",
+                    "dark": "./icons/kottg-dark.png"
+                },
                 "configuration": "./language-configuration.json"
             }
         ],

@@ -5,9 +5,11 @@
 # conservación de oferta, aislamiento de claves y KSM overflow.
 #
 # Identidad KVI = QSH completo de la dirección (lo que emite CALLER).
-import json, urllib.request, sys, subprocess
+import json, urllib.request, sys, subprocess, os
 
-ENGINE  = "http://localhost:8084"
+ENGINE  = os.environ.get("KOTTG_E2E_ENGINE", "http://localhost:8084")
+BIN_DIR = os.environ.get("KOTTG_E2E_BIN_DIR", "contracts")
+KSEL_BIN = os.environ.get("KOTTG_KSEL_BIN", "/tmp/kselbin")
 FAUCET  = "0x66d1acb3f9065eabecd97b0c2df07de45245518f"  # minter KVI-M (G)
 ALICE_A = "0xb01769d48d9ab0ab0029ce9b78e1de769cba11fd"
 BOB_A   = "0xc14e6d866bac49aaf92694a962d1a0a533475794"
@@ -21,7 +23,7 @@ EVE_A   = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"  # nunca tocada
 _SEL_CACHE = {}
 def sel(sig):
     if sig not in _SEL_CACHE:
-        out = subprocess.run(["/tmp/kselbin", sig], capture_output=True, text=True)
+        out = subprocess.run([KSEL_BIN, sig], capture_output=True, text=True)
         _SEL_CACHE[sig] = out.stdout.split()[1]
     return _SEL_CACHE[sig]
 
@@ -37,7 +39,7 @@ SEL = {
 }
 
 def ident(addr):
-    out = subprocess.run(["/tmp/kselbin", addr], capture_output=True, text=True)
+    out = subprocess.run([KSEL_BIN, addr], capture_output=True, text=True)
     return int(out.stdout.split()[-1], 16)
 
 PASSED = FAILED = 0
@@ -70,7 +72,7 @@ M = 2**256 - 1
 
 # ============ A. Despliegue e init ============
 print("=== A. Despliegue e init ===")
-bytecode = open("contracts/ValueInstrument.bin", "rb").read().hex()
+bytecode = open(os.path.join(BIN_DIR, "ValueInstrument.bin"), "rb").read().hex()
 req = {"creator": FAUCET, "bytecode": bytecode, "name": "KVI", "gasLimit": 8000000}
 r = urllib.request.Request(ENGINE + "/api/contract/deploy",
     data=json.dumps(req).encode(), headers={"Content-Type": "application/json"})

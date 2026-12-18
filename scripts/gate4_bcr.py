@@ -2,10 +2,12 @@
 # KSP-2 Gate 4 — BCR (Beacon Chain Root): ticker de producción autónoma de
 # bloques beacon + precompiles BEACONROOTLATEST/BEACONROOT/BEACONHEIGHT.
 # Verifica contra la Beacon API del nodo (:9084) y el anclaje on-chain.
-import json, urllib.request, subprocess, sys, time
+import json, urllib.request, subprocess, sys, time, os
 
-ENGINE  = "http://localhost:8084"
-BEACON  = "http://localhost:9084"
+ENGINE  = os.environ.get("KOTTG_E2E_ENGINE", "http://localhost:8084")
+BEACON  = os.environ.get("KOTTG_E2E_BEACON", "http://localhost:9084")
+BIN_DIR = os.environ.get("KOTTG_E2E_BIN_DIR", "contracts")
+KSEL_BIN = os.environ.get("KOTTG_KSEL_BIN", "/tmp/kselbin")
 G       = "0x66d1acb3f9065eabecd97b0c2df07de45245518f"
 
 # KSP-6B: selectores KSEL-8 computados en runtime desde la firma canónica
@@ -13,7 +15,7 @@ G       = "0x66d1acb3f9065eabecd97b0c2df07de45245518f"
 _SEL_CACHE = {}
 def sel(sig):
     if sig not in _SEL_CACHE:
-        out = subprocess.run(["/tmp/kselbin", sig], capture_output=True, text=True)
+        out = subprocess.run([KSEL_BIN, sig], capture_output=True, text=True)
         _SEL_CACHE[sig] = out.stdout.split()[1]
     return _SEL_CACHE[sig]
 
@@ -28,7 +30,7 @@ SEL = {
 }
 
 def ident(a):
-    return int(subprocess.run(["/tmp/kselbin", a], capture_output=True, text=True).stdout.split()[-1], 16)
+    return int(subprocess.run([KSEL_BIN, a], capture_output=True, text=True).stdout.split()[-1], 16)
 
 PASSED = FAILED = 0
 def check(desc, ok, detail=""):
@@ -75,7 +77,7 @@ check("ticker produce bloques beacon PBFT (≥2)", chains.get("PBFT", (None,))[0
       str(chains))
 
 # ============ Despliegue del contrato ============
-bytecode = open("contracts/BeaconAnchor.bin", "rb").read().hex()
+bytecode = open(os.path.join(BIN_DIR, "BeaconAnchor.bin"), "rb").read().hex()
 req = {"creator": G, "bytecode": bytecode, "name": "BeaconAnchor", "gasLimit": 8000000}
 r = urllib.request.Request(ENGINE + "/api/contract/deploy",
     data=json.dumps(req).encode(), headers={"Content-Type": "application/json"})
@@ -149,8 +151,13 @@ check("anchor() por no-owner → REVERT", not ok)
 
 print("=== D. Producción PBFT (vía Beacon API) ===")
 b1 = beacon_blocks().get("PBFT", (None, None))
-time.sleep(8)
-b2 = beacon_blocks().get("PBFT", (None, None))
+deadline = time.time() + 60
+b2 = b1
+while time.time() < deadline:
+    time.sleep(2)
+    b2 = beacon_blocks().get("PBFT", (None, None))
+    if b1[0] is not None and b2[0] is not None and b2[0] > b1[0]:
+        break
 check(f"beacon PBFT avanza autónomamente ({b1[0]} → {b2[0]})",
       b1[0] is not None and b2[0] is not None and b2[0] > b1[0], f"{b1} → {b2}")
 

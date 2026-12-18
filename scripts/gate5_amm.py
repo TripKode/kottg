@@ -3,9 +3,11 @@
 # contratos con persistencia real, atomicidad cross-contrato (journal
 # compartido), producto constante con fee, slippage y burn-by-custody.
 # Toda la matemática del pool se espeja EXACTAMENTE en Python (DIV floor).
-import json, urllib.request, subprocess, sys
+import json, urllib.request, subprocess, sys, os
 
-ENGINE = "http://localhost:8084"
+ENGINE = os.environ.get("KOTTG_E2E_ENGINE", "http://localhost:8084")
+BIN_DIR = os.environ.get("KOTTG_E2E_BIN_DIR", "contracts")
+KSEL_BIN = os.environ.get("KOTTG_KSEL_BIN", "/tmp/kselbin")
 G      = "0x66d1acb3f9065eabecd97b0c2df07de45245518f"
 ALICE  = "0xb01769d48d9ab0ab0029ce9b78e1de769cba11fd"
 BOB    = "0xc14e6d866bac49aaf92694a962d1a0a533475794"
@@ -13,7 +15,7 @@ CAROL  = "0xb6af90229c4fc6bc44b679adbee4b8e17dd32ec3"
 MAXU   = 2**256 - 1
 
 def ident(a):
-    return int(subprocess.run(["/tmp/kselbin", a], capture_output=True, text=True).stdout.split()[-1], 16)
+    return int(subprocess.run([KSEL_BIN, a], capture_output=True, text=True).stdout.split()[-1], 16)
 
 def w40(n): return "0x%040x" % n
 
@@ -22,7 +24,7 @@ def w40(n): return "0x%040x" % n
 _SEL_CACHE = {}
 def sel(sig):
     if sig not in _SEL_CACHE:
-        out = subprocess.run(["/tmp/kselbin", sig], capture_output=True, text=True)
+        out = subprocess.run([KSEL_BIN, sig], capture_output=True, text=True)
         _SEL_CACHE[sig] = out.stdout.split()[1]
     return _SEL_CACHE[sig]
 
@@ -56,16 +58,23 @@ def call(addr, sel, *args, caller=G, gas=4000000):
     r = urllib.request.Request(ENGINE + "/api/contract/call",
         data=json.dumps(req).encode(), headers={"Content-Type": "application/json"})
     try:
-        ex = json.load(urllib.request.urlopen(r, timeout=60)).get("execution", {})
-        return ex.get("success"), ex.get("return_data", "0x")
+        response = json.load(urllib.request.urlopen(r, timeout=60))
+        ex = response.get("execution", {})
+        if not ex.get("success"):
+            return False, json.dumps({"execution": ex, "response": response}, sort_keys=True)
+        return True, ex.get("return_data", "0x")
     except urllib.error.HTTPError as e:
-        return False, "HTTP" + str(e.code)
+        body = e.read().decode(errors="replace")
+        return False, "HTTP" + str(e.code) + ": " + body[:2000]
 
 def w(rd):
-    return int(rd[2:2+64], 16) if rd and len(rd) >= 66 else None
+    try:
+        return int(rd[2:2+64], 16) if rd and len(rd) >= 66 else None
+    except ValueError:
+        return None
 
 def deploy(name):
-    bc = open(f"contracts/{name}.bin", "rb").read().hex()
+    bc = open(os.path.join(BIN_DIR, f"{name}.bin"), "rb").read().hex()
     req = {"creator": G, "bytecode": bc, "name": name, "gasLimit": 8000000}
     r = urllib.request.Request(ENGINE + "/api/contract/deploy",
         data=json.dumps(req).encode(), headers={"Content-Type": "application/json"})
@@ -87,7 +96,9 @@ print(f"KVIA: {KVIA}\nKVIB: {KVIB}\nFactory: {FACAD}\n")
 print("=== A. CREATE (opcode) + registro on-chain ===")
 ok, rd = call(FACAD, FAC["createPool"], int(KVIA, 16), int(KVIB, 16), gas=8000000)
 POOL = w40(w(rd) or 0)
-check("factory.createPool() via CREATE×2 + CALLs", ok and POOL != w40(0), f"pool={POOL}")
+check("factory.createPool() via CREATE×2 + CALLs", ok and POOL != w40(0), f"pool={POOL}; response={rd}")
+if not ok:
+    sys.exit(1)
 PI = ident(POOL)  # identidad KVI del pool
 ok, rd = call(FACAD, FAC["numPools"])
 check("numPools() == 1", ok and w(rd) == 1)

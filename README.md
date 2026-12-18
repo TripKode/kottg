@@ -60,7 +60,7 @@ make ci
 
 `make ci` is the routine compiler gate. Run the full localnet check in a disposable Linux container with `make e2e-localnet-docker`; this is the preferred local E2E path. The native Windows runner remains available with `make e2e-localnet`, and its hosted Windows workflow is manual-only and has not been run on GitHub while hosted runner minutes are being conserved.
 
-Docker Desktop or Docker Engine and the sibling `../kodechain` checkout are required for the container run. It uses read-only Go source mounts, keeps generated keys in a temporary in-container `.local` filesystem, exposes no localnet ports to the host, and removes the container when the run ends.
+Docker Desktop or Docker Engine and a KodeChain checkout are required for the container run. By default, Kottg looks for the sibling `../kodechain`; set `KOTTG_KODECHAIN_DIR` to use a checkout elsewhere. Both source trees are mounted read-only, the host Go module cache is reused, generated keys stay in a temporary in-container `.local` filesystem, no localnet ports are exposed to the host, and Docker removes the container when the run ends. The runner checks that Go resolves the local module replacement to the mounted KodeChain checkout before starting.
 
 ## License
 

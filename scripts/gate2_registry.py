@@ -2,9 +2,11 @@
 # Gate 2 — KSP Fase 2: Registry.kg con map[address,u256] (QSH de slots),
 # vec[u256] (base+idx), sec.qsh (QSH runtime), u64 (range-check) y
 # dirección derivada wallet-scheme.
-import json, urllib.request, sys, subprocess
+import json, urllib.request, sys, subprocess, os
 
-ENGINE = "http://localhost:8084"
+ENGINE = os.environ.get("KOTTG_E2E_ENGINE", "http://localhost:8084")
+BIN_DIR = os.environ.get("KOTTG_E2E_BIN_DIR", "contracts")
+KSEL_BIN = os.environ.get("KOTTG_KSEL_BIN", "/tmp/kselbin")
 G    = "0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
 DEV1 = "0xb01769d48d9ab0ab0029ce9b78e1de769cba11fd"
 DEV2 = 0xc14e6d866bac49aaf92694a962d1a0a533475794  # int form
@@ -14,7 +16,7 @@ DEV2 = 0xc14e6d866bac49aaf92694a962d1a0a533475794  # int form
 _SEL_CACHE = {}
 def sel(sig):
     if sig not in _SEL_CACHE:
-        out = subprocess.run(["/tmp/kselbin", sig], capture_output=True, text=True)
+        out = subprocess.run([KSEL_BIN, sig], capture_output=True, text=True)
         _SEL_CACHE[sig] = out.stdout.split()[1]
     return _SEL_CACHE[sig]
 
@@ -30,7 +32,7 @@ SEL = {
     "getCounter": sel("getCounter()"),
     "setCounterBig": sel("setCounterBig(u64)"),
 }
-HASHG = int(subprocess.run(["/tmp/kselbin", G], capture_output=True, text=True).stdout.split()[-1], 16)
+HASHG = int(subprocess.run([KSEL_BIN, G], capture_output=True, text=True).stdout.split()[-1], 16)
 
 PASSED = FAILED = 0
 def call(addr, caller, sel, *args):
@@ -57,7 +59,7 @@ def check(desc, ok, detail=""):
 
 def w(rd, i=0): return int(rd[2+64*i:2+64*(i+1)],16) if len(rd) >= 2+64*(i+1) else None
 
-bytecode = open("contracts/Registry.bin","rb").read().hex()
+bytecode = open(os.path.join(BIN_DIR, "Registry.bin"),"rb").read().hex()
 req = {"creator": G, "bytecode": bytecode, "name": "RegistryKottg", "gasLimit": 8000000}
 r = urllib.request.Request(ENGINE + "/api/contract/deploy",
     data=json.dumps(req).encode(), headers={"Content-Type": "application/json"})
@@ -109,7 +111,7 @@ ok2, _, rd2 = call(ADDR, G, SEL["commit"], 12345)
 check("commit(12345) determinista (mismo hash 2 veces)",
       ok and ok2 and h_onchain == w(rd2) and h_onchain > 0, f"h={h_onchain}")
 # el hash on-chain debe coincidir con security.GenerateQuantumHash(pad32(12345))
-want = int(subprocess.run(["/tmp/kselbin"], capture_output=True, text=True,
+want = int(subprocess.run([KSEL_BIN], capture_output=True, text=True,
     input=None).stdout or "0", 16)  # ksel sin args no imprime — computo directo:
 import struct
 # computar via helper: pasar 32-byte big-endian de 12345 como address-like string no funciona;

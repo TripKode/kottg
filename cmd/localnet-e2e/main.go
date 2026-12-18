@@ -30,11 +30,16 @@ type nodeProcess struct {
 }
 
 type checkResult struct {
-	SchemaVersion int            `json:"schemaVersion"`
-	OK            bool           `json:"ok"`
-	BytecodeSize  *int           `json:"bytecodeSize"`
-	GasEstimate   *gasEstimate   `json:"gasEstimate"`
-	Effects       []effectReport `json:"effects"`
+	SchemaVersion int               `json:"schemaVersion"`
+	OK            bool              `json:"ok"`
+	BytecodeSize  *int              `json:"bytecodeSize"`
+	GasEstimate   *gasEstimate      `json:"gasEstimate"`
+	Effects       []effectReport    `json:"effects"`
+	Diagnostics   []checkDiagnostic `json:"diagnostics"`
+}
+
+type checkDiagnostic struct {
+	Code string `json:"code"`
 }
 
 type gasEstimate struct {
@@ -43,7 +48,9 @@ type gasEstimate struct {
 }
 
 type effectReport struct {
+	Contract              string         `json:"contract"`
 	Function              string         `json:"function"`
+	Effects               []string       `json:"effects"`
 	FunctionHash          string         `json:"functionHash"`
 	FunctionHashAlgorithm string         `json:"functionHashAlgorithm"`
 	FunctionHashKind      string         `json:"functionHashKind"`
@@ -334,6 +341,77 @@ func run() (resultErr error) {
 		return fmt.Errorf("u8 operation overflow changed stored state: %v / %s", err, rangeGet.Execution.ReturnData)
 	}
 	fmt.Println("PASS localnet VM: no-init contract, u8 boundaries, arithmetic/assignment/return overflow reverts without state mutation")
+	if runtime.GOOS == "linux" {
+		if err := runContractGates(repoRoot, workDir, kottgExe, accounts["LOCALNET_DPOS_VALIDATOR_ADDRESS"]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func runContractGates(repoRoot, workDir, kottgExe, dposValidator string) error {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		return fmt.Errorf("Linux contract gates require python3: %w", err)
+	}
+	kselBin := filepath.Join(workDir, "ksel8")
+	if err := runCommand(repoRoot, nil, nil, "go", "build", "-o", kselBin, "./cmd/ksel8"); err != nil {
+		return fmt.Errorf("build KSEL helper: %w", err)
+	}
+	binDir := filepath.Join(workDir, "contract-bytecode")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		return err
+	}
+	for _, name := range []string{"Registry", "ValueInstrument", "BeaconAnchor", "KLPFactory", "CPV", "Crowdfund", "DonationToken", "StakingQuery"} {
+		source := filepath.Join(repoRoot, "contracts", name+".kg")
+		output := filepath.Join(binDir, name+".bin")
+		if _, err := commandOutput(repoRoot, kottgExe, "-input", source, "-output", output); err != nil {
+			return fmt.Errorf("compile %s for localnet gate: %w", name, err)
+		}
+	}
+	if err := runContractEffectMatrix(repoRoot, workDir, kottgExe); err != nil {
+		return err
+	}
+	env := []string{
+		"KOTTG_E2E_ENGINE=http://127.0.0.1:8184",
+		"KOTTG_E2E_BEACON=http://127.0.0.1:9184",
+		"KOTTG_E2E_BIN_DIR=" + binDir,
+		"KOTTG_KSEL_BIN=" + kselBin,
+		"KOTTG_E2E_DPOS_VALIDATOR=" + dposValidator,
+		"PYTHONUNBUFFERED=1",
+	}
+	gates := []string{
+		"gate2_registry.py",
+		"gate3_audit_kvi.py",
+		"gate4_bcr.py",
+		"gate5_amm.py",
+		"gate7_crowdfund.py",
+		"gate8_staking.py",
+	}
+	if selected := strings.TrimSpace(os.Getenv("KOTTG_E2E_GATES")); selected != "" {
+		wanted := make(map[string]bool)
+		for _, name := range strings.Split(selected, ",") {
+			wanted[strings.TrimSpace(name)] = true
+		}
+		filtered := make([]string, 0, len(wanted))
+		for _, name := range gates {
+			if wanted[name] {
+				filtered = append(filtered, name)
+				delete(wanted, name)
+			}
+		}
+		if len(wanted) != 0 || len(filtered) == 0 {
+			return fmt.Errorf("KOTTG_E2E_GATES contains unknown or no gates: %q", selected)
+		}
+		gates = filtered
+	}
+	for _, script := range gates {
+		path := filepath.Join(repoRoot, "scripts", script)
+		fmt.Println("RUN localnet contract gate:", script)
+		if err := runPythonGate(python, repoRoot, path, env); err != nil {
+			return fmt.Errorf("localnet contract gate %s failed: %w", script, err)
+		}
+	}
 	return nil
 }
 
