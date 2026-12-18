@@ -1,0 +1,31 @@
+name: Optional Windows localnet E2E
+
+on:
+  workflow_dispatch:
+
+jobs:
+  localnet-e2e:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: TripKode/kodechain
+          ref: e2667e57f952050f937eeef03aa57c95ad25b010
+          path: kodechain-engine
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            kodechain-engine/go.sum
+      - name: Use checked out KodeChain module
+        run: go mod edit -replace=tc_node_validator_v2=./kodechain-engine
+      - name: Generate disposable localnet identities and genesis
+        working-directory: kodechain-engine
+        run: go run ./cmd/gen_testnet_accounts -network localnet
+      - name: Run cold localnet deployment and VM checks
+        run: go run ./cmd/localnet-e2e
+        env:
+          KOTTG_KODECHAIN_DIR: ${{ github.workspace }}\kodechain-engine

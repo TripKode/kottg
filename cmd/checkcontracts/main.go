@@ -42,6 +42,21 @@ func checkContractFile(path string, policy compiler.EffectsPolicy) error {
 		return fmt.Errorf("%s: semantic errors: %s", path, analyzer.PrettyPrint())
 	}
 	for _, contract := range program.Contracts {
+		for _, fn := range contract.Functions {
+			if _, err := compiler.CanonicalASTHash(fn); err != nil {
+				return fmt.Errorf("%s: cannot fingerprint %s.%s: %w", path, contract.Name, fn.Name, err)
+			}
+		}
+		for _, modifier := range contract.Modifiers {
+			if _, err := compiler.CanonicalASTHash(modifier); err != nil {
+				return fmt.Errorf("%s: cannot fingerprint %s.modifier:%s: %w", path, contract.Name, modifier.Name, err)
+			}
+		}
+		if contract.Init != nil {
+			if _, err := compiler.CanonicalASTHash(contract.Init); err != nil {
+				return fmt.Errorf("%s: cannot fingerprint %s.init: %w", path, contract.Name, err)
+			}
+		}
 		oneContract := &compiler.Program{Contracts: []*compiler.ContractDecl{contract}, Spans: program.Spans}
 		if _, err := compiler.NewBytecodeGenerator().Generate(oneContract); err != nil {
 			return fmt.Errorf("%s: backend error for %s: %w", path, contract.Name, err)

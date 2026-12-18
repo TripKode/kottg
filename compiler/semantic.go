@@ -37,7 +37,13 @@ func (sa *SemanticAnalyzer) Errors() []string {
 func (sa *SemanticAnalyzer) Effects() []EffectReport {
 	result := make([]EffectReport, len(sa.effects))
 	for i, report := range sa.effects {
-		result[i] = EffectReport{Contract: report.Contract, Function: report.Function, Effects: append([]Effect(nil), report.Effects...)}
+		result[i] = EffectReport{
+			Contract: report.Contract, Function: report.Function,
+			Effects:               append([]Effect(nil), report.Effects...),
+			FunctionHash:          report.FunctionHash,
+			FunctionHashAlgorithm: report.FunctionHashAlgorithm,
+			FunctionHashKind:      report.FunctionHashKind,
+		}
 		if report.Span != nil {
 			spanCopy := *report.Span
 			result[i].Span = &spanCopy

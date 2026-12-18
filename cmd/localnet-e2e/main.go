@@ -1,7 +1,7 @@
 //go:build windows
 
 // Command localnet-e2e performs a cold Kottg deployment and VM run against an
-// isolated KodeChain localnet using the existing localnet identities.
+// isolated KodeChain localnet using disposable localnet identities.
 package main
 
 import (
@@ -42,14 +42,19 @@ type gasEstimate struct {
 }
 
 type effectReport struct {
-	Function     string         `json:"function"`
-	BytecodeSize *int           `json:"bytecodeSize"`
-	GasEstimate  *gasEstimate   `json:"gasEstimate"`
-	Delta        *functionDelta `json:"delta"`
+	Function              string         `json:"function"`
+	FunctionHash          string         `json:"functionHash"`
+	FunctionHashAlgorithm string         `json:"functionHashAlgorithm"`
+	FunctionHashKind      string         `json:"functionHashKind"`
+	BytecodeSize          *int           `json:"bytecodeSize"`
+	GasEstimate           *gasEstimate   `json:"gasEstimate"`
+	Delta                 *functionDelta `json:"delta"`
 }
 
 type functionDelta struct {
-	Status string `json:"status"`
+	Status              string `json:"status"`
+	HashStatus          string `json:"hashStatus"`
+	FunctionHashChanged *bool  `json:"functionHashChanged"`
 }
 
 type apiResponse struct {
@@ -76,9 +81,16 @@ func run() (resultErr error) {
 	if err != nil {
 		return err
 	}
-	engineRoot, err := filepath.Abs(filepath.Join(repoRoot, "..", "kodechain"))
+	engineRoot := strings.TrimSpace(os.Getenv("KOTTG_KODECHAIN_DIR"))
+	if engineRoot == "" {
+		engineRoot = filepath.Join(repoRoot, "..", "kodechain")
+	}
+	engineRoot, err = filepath.Abs(engineRoot)
 	if err != nil {
 		return err
+	}
+	if _, err := os.Stat(filepath.Join(engineRoot, "go.mod")); err != nil {
+		return fmt.Errorf("KodeChain engine directory %s is unavailable: %w", engineRoot, err)
 	}
 	localnetDir := filepath.Join(engineRoot, ".local", "localnet")
 	accounts, err := readEnvFile(filepath.Join(localnetDir, "accounts.env"))
@@ -182,11 +194,11 @@ func run() (resultErr error) {
 	if err := json.Unmarshal(checkOut, &checked); err != nil {
 		return fmt.Errorf("check stdout is not clean JSON: %w; output=%q", err, checkOut)
 	}
-	if !checked.OK || checked.SchemaVersion != 1 || checked.BytecodeSize == nil || *checked.BytecodeSize <= 0 || checked.GasEstimate == nil || checked.GasEstimate.Status != "unknown" || len(checked.Effects) != 7 {
+	if !checked.OK || checked.SchemaVersion != 2 || checked.BytecodeSize == nil || *checked.BytecodeSize <= 0 || checked.GasEstimate == nil || checked.GasEstimate.Status != "unknown" || len(checked.Effects) != 7 {
 		return fmt.Errorf("check schema/size/gas/effects validation failed: %+v", checked)
 	}
 	for _, report := range checked.Effects {
-		if report.GasEstimate == nil || report.GasEstimate.Status != "unknown" || report.Delta == nil || report.Delta.Status != "not_compared" {
+		if len(report.FunctionHash) != 64 || report.FunctionHashAlgorithm != "sha256" || report.FunctionHashKind != "canonical-ast-v1" || report.GasEstimate == nil || report.GasEstimate.Status != "unknown" || report.Delta == nil || report.Delta.Status != "not_compared" || report.Delta.HashStatus != "not_compared" {
 			return fmt.Errorf("missing function gas/delta metadata for %s", report.Function)
 		}
 	}
@@ -203,11 +215,11 @@ func run() (resultErr error) {
 		return fmt.Errorf("baseline stdout is not clean JSON: %w", err)
 	}
 	for _, report := range compared.Effects {
-		if report.Delta == nil || report.Delta.Status != "compared" {
+		if report.Delta == nil || report.Delta.Status != "compared" || report.Delta.HashStatus != "compared" || report.Delta.FunctionHashChanged == nil || *report.Delta.FunctionHashChanged {
 			return fmt.Errorf("missing baseline delta for %s", report.Function)
 		}
 	}
-	fmt.Println("PASS check JSON: schema, bytecode size, unknown gas, effect policy and per-function deltas")
+	fmt.Println("PASS check JSON: schema v2, canonical function hashes, baseline deltas and effect policy")
 
 	bytecodePath := filepath.Join(workDir, "SimpleStorage.bin")
 	if _, err := commandOutput(repoRoot, kottgExe, "-input", source, "-output", bytecodePath); err != nil {

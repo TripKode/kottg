@@ -21,13 +21,16 @@ const (
 
 // EffectReport contains the inferred, transitive effects of one declaration.
 type EffectReport struct {
-	Contract     string         `json:"contract"`
-	Function     string         `json:"function"`
-	Effects      []Effect       `json:"effects"`
-	Span         *SourceSpan    `json:"span,omitempty"`
-	BytecodeSize *int           `json:"bytecodeSize"`
-	GasEstimate  *GasEstimate   `json:"gasEstimate,omitempty"`
-	Delta        *FunctionDelta `json:"delta,omitempty"`
+	Contract              string         `json:"contract"`
+	Function              string         `json:"function"`
+	Effects               []Effect       `json:"effects"`
+	Span                  *SourceSpan    `json:"span,omitempty"`
+	FunctionHash          string         `json:"functionHash,omitempty"`
+	FunctionHashAlgorithm string         `json:"functionHashAlgorithm,omitempty"`
+	FunctionHashKind      string         `json:"functionHashKind,omitempty"`
+	BytecodeSize          *int           `json:"bytecodeSize"`
+	GasEstimate           *GasEstimate   `json:"gasEstimate,omitempty"`
+	Delta                 *FunctionDelta `json:"delta,omitempty"`
 }
 
 type GasEstimate struct {
@@ -38,6 +41,9 @@ type GasEstimate struct {
 type FunctionDelta struct {
 	Status               string   `json:"status"`
 	Added                bool     `json:"added,omitempty"`
+	HashStatus           string   `json:"hashStatus,omitempty"`
+	PreviousFunctionHash string   `json:"previousFunctionHash,omitempty"`
+	FunctionHashChanged  *bool    `json:"functionHashChanged,omitempty"`
 	PreviousBytecodeSize *int     `json:"previousBytecodeSize,omitempty"`
 	BytecodeSizeChange   *int     `json:"bytecodeSizeChange,omitempty"`
 	EffectsAdded         []Effect `json:"effectsAdded"`

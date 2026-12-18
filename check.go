@@ -23,10 +23,13 @@ type checkResult struct {
 }
 
 type removedFunctionReport struct {
-	Contract     string            `json:"contract"`
-	Function     string            `json:"function"`
-	BytecodeSize *int              `json:"bytecodeSize"`
-	Effects      []compiler.Effect `json:"effects"`
+	Contract              string            `json:"contract"`
+	Function              string            `json:"function"`
+	FunctionHash          string            `json:"functionHash,omitempty"`
+	FunctionHashAlgorithm string            `json:"functionHashAlgorithm,omitempty"`
+	FunctionHashKind      string            `json:"functionHashKind,omitempty"`
+	BytecodeSize          *int              `json:"bytecodeSize"`
+	Effects               []compiler.Effect `json:"effects"`
 }
 
 func runCheck(args []string) int {
@@ -44,7 +47,7 @@ func runCheck(args []string) int {
 	}
 
 	result := checkResult{
-		SchemaVersion: 1, OK: true,
+		SchemaVersion: 2, OK: true,
 		GasEstimate: &compiler.GasEstimate{Status: "unknown", Reason: "no validated static gas model for state-dependent VM execution"},
 		Diagnostics: []compiler.Diagnostic{}, Effects: []compiler.EffectReport{},
 		RemovedFunctions: []removedFunctionReport{},
@@ -82,6 +85,7 @@ func runCheck(args []string) int {
 			result.OK = false
 		}
 		result.Effects = analyzer.Effects()
+		attachFunctionHashes(program, *input, &result)
 		diagnostics := analyzer.Diagnostics()
 		for i := range diagnostics {
 			diagnostics[i].File = *input
@@ -181,7 +185,8 @@ func compileCheckContracts(program *compiler.Program, sourceFile string, result 
 			}
 			report.GasEstimate = &compiler.GasEstimate{Status: "unknown", Reason: reason}
 			report.Delta = &compiler.FunctionDelta{
-				Status: "not_compared", EffectsAdded: []compiler.Effect{}, EffectsRemoved: []compiler.Effect{},
+				Status: "not_compared", HashStatus: "not_compared",
+				EffectsAdded: []compiler.Effect{}, EffectsRemoved: []compiler.Effect{},
 			}
 		}
 	}
@@ -196,7 +201,60 @@ func markEffectsUncompiled(reports []compiler.EffectReport, reason string) {
 	for i := range reports {
 		reports[i].GasEstimate = &compiler.GasEstimate{Status: "unknown", Reason: reason}
 		reports[i].Delta = &compiler.FunctionDelta{
-			Status: "not_compared", EffectsAdded: []compiler.Effect{}, EffectsRemoved: []compiler.Effect{},
+			Status: "not_compared", HashStatus: "not_compared",
+			EffectsAdded: []compiler.Effect{}, EffectsRemoved: []compiler.Effect{},
+		}
+	}
+}
+
+func attachFunctionHashes(program *compiler.Program, sourceFile string, result *checkResult) {
+	nodes := make(map[string][]compiler.Node)
+	for _, contract := range program.Contracts {
+		for _, fn := range contract.Functions {
+			key := contract.Name + "." + fn.Name
+			nodes[key] = append(nodes[key], fn)
+		}
+		for _, modifier := range contract.Modifiers {
+			key := contract.Name + ".modifier:" + modifier.Name
+			nodes[key] = append(nodes[key], modifier)
+		}
+		if contract.Init != nil {
+			key := contract.Name + ".init"
+			nodes[key] = append(nodes[key], contract.Init)
+		}
+	}
+
+	keys := make([]string, 0, len(nodes))
+	for key := range nodes {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if len(nodes[key]) != 1 {
+			result.OK = false
+			result.Diagnostics = append(result.Diagnostics, compiler.Diagnostic{
+				Code: "compiler.ambiguous-function-id", Severity: "error",
+				Message: "cannot assign a unique function hash to duplicate declaration " + key,
+				File:    sourceFile,
+			})
+			continue
+		}
+		hash, err := compiler.CanonicalASTHash(nodes[key][0])
+		if err != nil {
+			result.OK = false
+			result.Diagnostics = append(result.Diagnostics, compiler.Diagnostic{
+				Code: "compiler.function-hash", Severity: "error",
+				Message: err.Error(), File: sourceFile,
+			})
+			continue
+		}
+		for i := range result.Effects {
+			report := &result.Effects[i]
+			if report.Contract+"."+report.Function == key {
+				report.FunctionHash = hash
+				report.FunctionHashAlgorithm = compiler.FunctionHashAlgorithm
+				report.FunctionHashKind = compiler.FunctionHashKind
+			}
 		}
 	}
 }
@@ -213,8 +271,8 @@ func readCheckBaseline(path string) (checkResult, error) {
 	if err := decoder.Decode(&baseline); err != nil {
 		return checkResult{}, fmt.Errorf("invalid check baseline JSON: %w", err)
 	}
-	if baseline.SchemaVersion != 1 || !baseline.OK {
-		return checkResult{}, fmt.Errorf("baseline must be a successful schemaVersion 1 check result")
+	if (baseline.SchemaVersion != 1 && baseline.SchemaVersion != 2) || !baseline.OK {
+		return checkResult{}, fmt.Errorf("baseline must be a successful schemaVersion 1 or 2 check result")
 	}
 	var extra any
 	if err := decoder.Decode(&extra); err != io.EOF {
@@ -237,11 +295,15 @@ func applyFunctionDeltas(current *checkResult, baseline checkResult) {
 		key := report.Contract + "." + report.Function
 		seen[key] = true
 		delta := &compiler.FunctionDelta{
-			Status: "compared", EffectsAdded: []compiler.Effect{}, EffectsRemoved: []compiler.Effect{},
+			Status: "compared", HashStatus: "unavailable",
+			EffectsAdded: []compiler.Effect{}, EffectsRemoved: []compiler.Effect{},
 		}
 		old, exists := previous[key]
 		if !exists {
 			delta.Added = true
+			if report.FunctionHash != "" {
+				delta.HashStatus = "added"
+			}
 			delta.EffectsAdded = append(delta.EffectsAdded, report.Effects...)
 			report.Delta = delta
 			continue
@@ -252,6 +314,17 @@ func applyFunctionDeltas(current *checkResult, baseline checkResult) {
 			if report.BytecodeSize != nil {
 				sizeChange := *report.BytecodeSize - oldSize
 				delta.BytecodeSizeChange = &sizeChange
+			}
+		}
+		if report.FunctionHash != "" && old.FunctionHash != "" {
+			if report.FunctionHashAlgorithm == old.FunctionHashAlgorithm && report.FunctionHashKind == old.FunctionHashKind {
+				changed := report.FunctionHash != old.FunctionHash
+				delta.HashStatus = "compared"
+				delta.PreviousFunctionHash = old.FunctionHash
+				delta.FunctionHashChanged = &changed
+			} else {
+				delta.HashStatus = "incompatible"
+				delta.PreviousFunctionHash = old.FunctionHash
 			}
 		}
 		oldEffects := make(map[compiler.Effect]bool, len(old.Effects))
@@ -276,7 +349,10 @@ func applyFunctionDeltas(current *checkResult, baseline checkResult) {
 		if !seen[key] {
 			current.RemovedFunctions = append(current.RemovedFunctions, removedFunctionReport{
 				Contract: report.Contract, Function: report.Function,
-				BytecodeSize: report.BytecodeSize, Effects: append([]compiler.Effect(nil), report.Effects...),
+				FunctionHash:          report.FunctionHash,
+				FunctionHashAlgorithm: report.FunctionHashAlgorithm,
+				FunctionHashKind:      report.FunctionHashKind,
+				BytecodeSize:          report.BytecodeSize, Effects: append([]compiler.Effect(nil), report.Effects...),
 			})
 		}
 	}
