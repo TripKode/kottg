@@ -36,17 +36,21 @@ func BenchmarkCompileContracts(b *testing.B) {
 }
 
 func compilePipeline(source string) error {
+	_, err := compilePipelineBytecode(source)
+	return err
+}
+
+func compilePipelineBytecode(source string) ([]byte, error) {
 	parser := NewParser(NewLexer(source))
 	program := parser.ParseProgram()
 	if errs := parser.Errors(); len(errs) != 0 {
-		return errString(strings.Join(errs, "\n"))
+		return nil, errString(strings.Join(errs, "\n"))
 	}
 	analyzer := NewSemanticAnalyzer()
 	if !analyzer.Analyze(program) {
-		return errString(analyzer.PrettyPrint())
+		return nil, errString(analyzer.PrettyPrint())
 	}
-	_, err := NewBytecodeGenerator().Generate(program)
-	return err
+	return NewBytecodeGenerator().Generate(program)
 }
 
 type errString string
