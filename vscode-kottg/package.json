@@ -1,22 +1,37 @@
 {
     "name": "kottg-language",
     "displayName": "Kottg Language Support",
-    "description": "Language support for KodeChain Kottg smart contracts",
-    "version": "1.0.0",
-    "publisher": "kodechain",
+    "description": "Syntax highlighting, snippets, and real-time LSP diagnostics for the Kottg programming language",
+    "version": "1.1.0",
+    "publisher": "tripkode",
     "engines": {
         "vscode": "^1.60.0"
     },
     "categories": [
-        "Programming Languages"
+        "Programming Languages",
+        "Themes"
+    ],
+    "main": "./extension.js",
+    "activationEvents": [
+        "onLanguage:kottg"
     ],
     "keywords": [
         "kottg",
-        "kodechain",
-        "blockchain",
-        "smart contracts"
+        "programming language",
+        "compiler",
+        "lsp",
+        "syntax highlighting"
     ],
     "icon": "icons/kottg-light.png",
+    "files": [
+        "extension.js",
+        "language-configuration.json",
+        "icons/",
+        "snippets/",
+        "syntaxes/",
+        "themes/",
+        "LICENSE"
+    ],
     "contributes": {
         "languages": [
             {
@@ -54,11 +69,27 @@
                 "uiTheme": "vs-dark",
                 "path": "./themes/kottg-dark.json"
             }
-        ]
+        ],
+        "commands": [
+            {
+                "command": "kottg.restartLanguageServer",
+                "title": "Kottg: Restart Language Server"
+            }
+        ],
+        "configuration": {
+            "title": "Kottg",
+            "properties": {
+                "kottgLsp.serverPath": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Absolute path to the kottg-lsp executable. Leave empty to use the precompiled binary shipped with the extension (bin/<platform>/)."
+                }
+            }
+        }
     },
     "repository": {
         "type": "git",
-        "url": "https://github.com/kodechain/kottg"
+        "url": "https://github.com/TripKode/kottg"
     },
     "license": "MIT"
 }

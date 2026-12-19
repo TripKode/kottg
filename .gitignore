@@ -76,6 +76,12 @@ vscode-kottg/package-lock.json
 vscode-kottg/.vscode-test/
 vscode-kottg/out/
 
+# Precompiled LSP binaries (shipped via .vsix / GitHub Releases, not git)
+vscode-kottg/bin/
+
+# Temporary test files
+hello.kg
+
 # Contract compilation artifacts in test directories
 test/*.bin
 examples/*.bin
@@ -101,3 +107,5 @@ test-artifacts/
 *.junit.xml
 *.pprof
 *.trace
+
+token.txt

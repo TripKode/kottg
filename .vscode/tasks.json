@@ -22,6 +22,26 @@
             "problemMatcher": []
         },
         {
+            "label": "Build Kottg LSP Server",
+            "type": "shell",
+            "command": "go",
+            "args": [
+                "build",
+                "-o",
+                "kottg-lsp.exe",
+                "./cmd/kottg-lsp"
+            ],
+            "group": {
+                "kind": "build",
+                "isDefault": false
+            },
+            "presentation": {
+                "reveal": "always",
+                "panel": "new"
+            },
+            "problemMatcher": []
+        },
+        {
             "label": "Compile Current Contract",
             "type": "shell",
             "command": "${workspaceFolder}/kottg.exe",
@@ -41,13 +61,38 @@
             },
             "problemMatcher": {
                 "owner": "kottg",
-                "fileLocation": ["relative", "${workspaceFolder}"],
                 "pattern": {
-                    "regexp": "^Line (\\d+):(\\d+) - (.*)$",
-                    "file": 1,
+                    "regexp": "^\\s+-\\s+Line (\\d+):(\\d+) - (.*)$",
                     "line": 1,
                     "column": 2,
                     "message": 3
+                }
+            }
+        },
+        {
+            "label": "Check Current Contract (Problems)",
+            "type": "shell",
+            "command": "${workspaceFolder}/kottg.exe",
+            "args": [
+                "check",
+                "-input",
+                "${file}"
+            ],
+            "group": "build",
+            "presentation": {
+                "reveal": "silent",
+                "panel": "shared",
+                "clear": true
+            },
+            "problemMatcher": {
+                "owner": "kottg",
+                "fileLocation": "absolute",
+                "pattern": {
+                    "regexp": "^(.+?):(\\d+):(\\d+): ((?:[^:]+): .*)$",
+                    "file": 1,
+                    "line": 2,
+                    "column": 3,
+                    "message": 4
                 }
             }
         },
@@ -104,11 +149,7 @@
         {
             "label": "Compile All Example Contracts",
             "type": "shell",
-            "command": "bash",
-            "args": [
-                "-c",
-                "for f in contracts/*.kg; do ./kottg.exe -input \"$f\" -verbose; done"
-            ],
+            "command": "Get-ChildItem contracts/*.kg | ForEach-Object { & '${workspaceFolder}/kottg.exe' -input $_.FullName }",
             "group": "build",
             "presentation": {
                 "reveal": "always",
