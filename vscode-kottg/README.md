@@ -159,21 +159,25 @@ contract MyContract {
 ## Language Server Distribution
 
 The real-time features (diagnostics, completion, hover, symbols) are provided
-by `kottg-lsp`, a Go language server. Instead of requiring users to install Go
-and build it themselves, the extension ships precompiled binaries for every
-platform inside `vscode-kottg/bin/`:
+by `kottg-lsp`, a Go language server. To keep the extension lightweight and
+avoid shipping unsigned executables in the `.vsix`, the extension does **not**
+bundle the binary. Instead:
 
-| Platform | Binary |
-|----------|--------|
-| Windows x64 | `bin/win32-x64/kottg-lsp.exe` |
-| Linux x64 | `bin/linux-x64/kottg-lsp` |
-| macOS x64 (Intel) | `bin/darwin-x64/kottg-lsp` |
-| macOS arm64 (Apple Silicon) | `bin/darwin-arm64/kottg-lsp` |
+1. On first activation, the extension downloads `kottg-lsp` automatically from
+   [GitHub Releases](https://github.com/TripKode/kottg/releases) into
+   `context.globalStorageUri` (one-time download per machine).
+2. You can override the location with the `kottgLsp.serverPath` setting.
+3. You can change the GitHub release tag with the `kottgLsp.releaseTag`
+   setting (default: `v1.1.1`).
 
-The extension auto-detects the user's platform and launches the matching
-binary. You can override the location with the `kottgLsp.serverPath` setting.
+| Platform | Binary in GitHub Release |
+|----------|--------------------------|
+| Windows x64 | `kottg-lsp-win32-x64.exe` |
+| Linux x64 | `kottg-lsp-linux-x64` |
+| macOS x64 (Intel) | `kottg-lsp-darwin-x64` |
+| macOS arm64 (Apple Silicon) | `kottg-lsp-darwin-arm64` |
 
-To rebuild the binaries from the repository root:
+To rebuild the binaries locally:
 
 ```sh
 # Windows PowerShell
@@ -192,8 +196,7 @@ The extension is published to two marketplaces:
 ```sh
 npm install -g @vscode/vsce
 cd vscode-kottg
-vsce package           # produces kottg-language-1.1.0.vsix
-vsce publish           # requires publisher "tripkode" registered on Azure DevOps
+vsce publish patch     # produces and publishes kottg-language-1.1.1.vsix
 ```
 
 ### Open VSX (Cursor, Windsurf, VSCodium, and other compatible editors)
@@ -201,7 +204,7 @@ vsce publish           # requires publisher "tripkode" registered on Azure DevOp
 ```sh
 npm install -g ovsx
 ovsx login
-ovsx publish kottg-language-1.1.0.vsix
+ovsx publish kottg-language-1.1.1.vsix
 ```
 
 Both stores use the same `.vsix` produced by `vsce package`. The README and

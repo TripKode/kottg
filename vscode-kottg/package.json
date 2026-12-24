@@ -2,7 +2,7 @@
     "name": "kottg-language",
     "displayName": "Kottg Language Support",
     "description": "Syntax highlighting, snippets, and real-time LSP diagnostics for the Kottg programming language",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "publisher": "tripkode",
     "engines": {
         "vscode": "^1.60.0"

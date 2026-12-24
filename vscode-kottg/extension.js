@@ -9,10 +9,25 @@ const vscode = require('vscode');
 const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
+const https = require('https');
+const http = require('http');
 
 let connection = null;
 let diagnosticCollection = null;
 let outputChannel = null;
+
+// GitHub Releases base URL for precompiled kottg-lsp binaries.
+// Create a release (e.g. tag v1.1.0) in https://github.com/TripKode/kottg
+// and attach the four binaries listed below.
+const GITHUB_RELEASES_BASE =
+    'https://github.com/TripKode/kottg/releases/download';
+
+const BINARY_NAMES = {
+    'win32-x64':   'kottg-lsp-win32-x64.exe',
+    'linux-x64':   'kottg-lsp-linux-x64',
+    'darwin-x64':  'kottg-lsp-darwin-x64',
+    'darwin-arm64':'kottg-lsp-darwin-arm64',
+};
 
 // ---------------------------------------------------------------------------
 // JSON-RPC connection over stdio
@@ -161,36 +176,95 @@ function exeName() {
     return process.platform === 'win32' ? 'kottg-lsp.exe' : 'kottg-lsp';
 }
 
-function findServerPath(extensionPath) {
-    // 1. Respect an explicit user override.
+// Download a file from a URL to a destination path. Returns a promise that
+// resolves when the download completes.
+function downloadFile(url, dest) {
+    return new Promise(function (resolve, reject) {
+        const lib = url.startsWith('https:') ? https : http;
+        const file = fs.createWriteStream(dest);
+        const req = lib.get(url, function (res) {
+            if (res.statusCode !== 200) {
+                file.close();
+                fs.unlinkSync(dest);
+                reject(new Error('HTTP ' + res.statusCode + ' downloading ' + url));
+                return;
+            }
+            res.pipe(file);
+            file.on('finish', function () {
+                file.close(resolve);
+            });
+        });
+        req.on('error', function (err) {
+            file.close();
+            fs.unlinkSync(dest);
+            reject(err);
+        });
+    });
+}
+
+// Resolve (or download) the kottg-lsp binary path for this platform.
+// Order of preference:
+//   1. kottgLsp.serverPath setting (explicit override)
+//   2. Already-downloaded binary in context.globalStorage
+//   3. Bundled binary inside the extension folder (dev / local install)
+//   4. Binary in the workspace folder (local development)
+//   5. Download from GitHub Releases into context.globalStorage
+async function resolveServerBinary(context) {
+    // 1. Explicit user override.
     const configured = vscode.workspace.getConfiguration('kottgLsp').get('serverPath');
-    if (configured) return configured;
+    if (configured && fs.existsSync(configured)) return configured;
 
-    // 2. Use the precompiled binary shipped inside the extension (Option A).
     const dir = platformDir();
-    if (dir && extensionPath) {
-        const candidate = path.join(extensionPath, 'bin', dir, exeName());
-        if (fs.existsSync(candidate)) return candidate;
-    }
+    if (!dir) return null;
 
-    // 3. Fallback: look in the workspace folder (for local development).
+    // 2. Already downloaded into global storage.
+    const storageDir = context.globalStorageUri.fsPath;
+    const downloaded = path.join(storageDir, exeName());
+    if (fs.existsSync(downloaded)) return downloaded;
+
+    // 3. Bundled inside the extension folder.
+    const bundled = path.join(context.extensionPath, 'bin', dir, exeName());
+    if (fs.existsSync(bundled)) return bundled;
+
+    // 4. Workspace folder (local development).
     const folders = vscode.workspace.workspaceFolders || [];
     for (const folder of folders) {
         const candidate = path.join(folder.uri.fsPath, exeName());
         if (fs.existsSync(candidate)) return candidate;
     }
-    return null;
+
+    // 5. Download from GitHub Releases.
+    const tag = vscode.workspace.getConfiguration('kottgLsp').get('releaseTag', 'v1.1.1');
+    const fileName = BINARY_NAMES[dir];
+    if (!fileName) {
+        outputChannel.appendLine('kottg-lsp: no binary name for platform ' + dir);
+        return null;
+    }
+    const url = GITHUB_RELEASES_BASE + '/' + tag + '/' + fileName;
+    outputChannel.appendLine('kottg-lsp: downloading from ' + url);
+    try {
+        fs.mkdirSync(storageDir, { recursive: true });
+        await downloadFile(url, downloaded);
+        if (process.platform !== 'win32') {
+            try { fs.chmodSync(downloaded, 0o755); } catch (e) { /* ignore */ }
+        }
+        outputChannel.appendLine('kottg-lsp: downloaded to ' + downloaded);
+        return downloaded;
+    } catch (err) {
+        outputChannel.appendLine('kottg-lsp: download failed: ' + err.message);
+        return null;
+    }
 }
 
-function startServer(extensionPath) {
-    const serverPath = findServerPath(extensionPath);
+async function startServer(context) {
+    const serverPath = await resolveServerBinary(context);
     if (!serverPath) {
         outputChannel.appendLine('kottg-lsp not found; LSP features disabled.');
         outputChannel.appendLine('   - Set kottgLsp.serverPath to an executable, or');
-        outputChannel.appendLine('   - Reinstall the extension (binaries ship under extension bin/).');
+        outputChannel.appendLine('   - Ensure a GitHub Release exists at ' + GITHUB_RELEASES_BASE);
         vscode.window
             .showErrorMessage(
-                'Kottg: language server not found. Set kottgLsp.serverPath or reinstall the extension.',
+                'Kottg: language server not found. Set kottgLsp.serverPath or check GitHub Releases.',
                 'Open Settings'
             )
             .then(function (choice) {
@@ -202,10 +276,6 @@ function startServer(extensionPath) {
     }
 
     outputChannel.appendLine('Starting language server: ' + serverPath);
-    // Ensure the binary is executable on POSIX systems.
-    if (process.platform !== 'win32') {
-        try { fs.chmodSync(serverPath, 0o755); } catch (e) { /* ignore */ }
-    }
     const proc = spawn(serverPath, [], { windowsHide: true });
     connection = new JsonRpcConnection(proc);
     connection.notificationHandler = onServerNotification;
@@ -358,7 +428,7 @@ function mapSymbols(symbols) {
 // Activation
 // ---------------------------------------------------------------------------
 
-function activate(context) {
+async function activate(context) {
     outputChannel = vscode.window.createOutputChannel('Kottg Language Server');
     diagnosticCollection = vscode.languages.createDiagnosticCollection('kottg');
     context.subscriptions.push(outputChannel, diagnosticCollection);
@@ -422,19 +492,19 @@ function activate(context) {
                 diagnosticCollection.delete(vscode.Uri.parse(doc.uri));
             }
         }),
-        vscode.commands.registerCommand('kottg.restartLanguageServer', function () {
+        vscode.commands.registerCommand('kottg.restartLanguageServer', async function () {
             stopServer();
-            startServer();
+            await startServer(context);
         }),
         vscode.workspace.onDidChangeConfiguration(function (event) {
             if (event.affectsConfiguration('kottgLsp.serverPath')) {
                 stopServer();
-                startServer();
+                startServer(context);
             }
         })
     );
 
-    startServer(context.extensionPath);
+    await startServer(context);
 }
 
 function deactivate() {
